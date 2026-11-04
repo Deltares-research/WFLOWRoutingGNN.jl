@@ -118,6 +118,15 @@ function _nonnegative_floor(x, smooth::Bool, softness::Float32)
     return β .* (max.(z, 0f0) .+ log1p.(exp.(.-abs.(z))))
 end
 
+# Scalar twin of `_nonnegative_floor` for use inside the hybrid's fused kernel (same
+# arithmetic, element by element; a test checks the two agree bit for bit).
+@inline function _nonnegative_floor_el(x, smooth::Bool, softness::Float32)
+    smooth || return max(0f0, x)
+    β = max(Float32(softness), 1f-6)
+    z = x / β
+    return β * (max(z, 0f0) + log1p(exp(-abs(z))))
+end
+
 Flux.@layer ThetaKinematicWave
 Flux.trainable(::ThetaKinematicWave) = (;)  # physics constants, not optimised
 
@@ -895,18 +904,55 @@ function precompute_batched(l::MuskingumContinuityHybrid, B::Int)
     )
 end
 
-# `M · x` for a `(1, n)` row `x`, with the same three dispatch paths as the θ layer
-# (single graph / precomputed block-diagonal / reshape fallback).
-function _mch_apply(l::MuskingumContinuityHybrid, M, Mb, x::AbstractMatrix, n::Int, n_rep::Int)
+# `M · X` for the `(N, n_rep)` per-graph layout of a step (`n = N·n_rep` nodes, graph-major), with
+# the same three dispatch paths as the θ layer (single graph / precomputed block-diagonal /
+# one SpMM over the graph columns). Returns an `(N, n_rep)` matrix.
+function _mch_apply(l::MuskingumContinuityHybrid, M, Mb, X::AbstractMatrix, n::Int, n_rep::Int)
     N_per = length(l.postscale_q)
     if n_rep == 1
-        return (_topology_mul(M, x'))'
+        return _topology_mul(M, X)
     elseif !isnothing(Mb) && n == l.batch_size * N_per
-        return (_topology_mul(Mb, x'))'
+        return reshape(_topology_mul(Mb, reshape(X, n, 1)), N_per, n_rep)
     else
-        return reshape(_topology_mul(M, reshape(x, N_per, n_rep)), 1, n)
+        return _topology_mul(M, X)
     end
 end
+
+# Fused elementwise kernels of one hybrid step (GPU path). Each is a scalar function applied
+# with a single broadcast, so the step launches 5 elementwise kernels instead of ~17 (the GPU
+# step is launch-latency bound). The arithmetic and its order are those of the unfused
+# expressions; on the GPU the results agree to ~1e-6 (the device `tanh`/`log1p` differ in the
+# last bits). `pq, ph, μ*, σ*, piw` are per-node constants, `dt` the step [s].
+#
+# CPU keeps the unfused expressions (`_mch_step_unfused`): Zygote differentiates a fused CPU
+# broadcast element by element, which made the backward pass ~40x slower (30 ms vs 0.8 ms at
+# B = 8, 323 nodes), whereas on the GPU it runs the fused broadcast as one kernel.
+_mch_fuse(x::AbstractArray) = x isa CUDA.AnyCuArray   # CUDA is loaded after this file (see run.jl)
+
+# Backbone right-hand side `S[t] + dt·I[t+1]`, from the normalised state `s` (river_h row) and
+# the normalised inwater forcing `f`.
+@inline function _mch_rhs_el(s, f, pq, μh, σh, μiw, σiw, piw, dt)
+    S_curr = pq * (s * σh + μh)
+    I_next = (f * σiw + μiw) * piw
+    return S_curr + dt * I_next
+end
+
+# Normalised depth at t+1: backbone `S_bb`, bounded residual `rb·tanh(d)`, `≥ 0` floor.
+@inline function _mch_hnew_el(S_bb, d, pq, ph, μh, σh, rb, smooth, soft)
+    h_bb  = (S_bb / pq - μh) / σh
+    h_pre = h_bb + rb * tanh(d)
+    return _nonnegative_floor_el(ph * (h_pre * σh + μh), smooth, soft) / ph
+end
+
+# Continuity-readout right-hand side `I[t+1] − (S[t+1] − S[t])/dt`.
+@inline function _mch_rhs2_el(s, f, hn, pq, μh, σh, μiw, σiw, piw, dt)
+    S_curr = pq * (s * σh + μh)
+    I_next = (f * σiw + μiw) * piw
+    return I_next - (pq * hn - S_curr) / dt
+end
+
+# Normalised discharge from the readout `q` (`≥ 0`).
+@inline _mch_qnorm_el(q, pq, μq, σq) = (max(0f0, q) / pq - μq) / σq
 
 """
     (l::MuskingumContinuityHybrid)(g, state, forcing_next, Δ) -> next_state
@@ -915,12 +961,58 @@ One step of the hybrid (see [`MuskingumContinuityHybrid`](@ref)): backbone, boun
 residual `Δ`, depth floor, continuity readout. `state` is the normalised `(2, n)` state
 at `t` (only its `river_h` row is used); returns the normalised `(2, n)` state at `t+1`
 (`river_q` from the readout, `river_h` the carried storage).
+
+On GPU arrays the elementwise work is fused (`_mch_step_fused`); on CPU arrays the original
+unfused expressions run (`_mch_step_unfused`).
 """
 function (l::MuskingumContinuityHybrid)(g::GNNGraph, state::AbstractMatrix,
                                         forcing_next::AbstractMatrix, Δ::AbstractMatrix)
+    return _mch_fuse(state) ? _mch_step_fused(l, g, state, forcing_next, Δ) :
+                              _mch_step_unfused(l, g, state, forcing_next, Δ)
+end
+
+# Fused path: the `n = N·n_rep` nodes are viewed as an `(N, n_rep)` matrix, so the `(N, 1)`
+# per-node constants broadcast over the graphs of a batch without being tiled.
+function _mch_step_fused(l::MuskingumContinuityHybrid, g::GNNGraph, state::AbstractMatrix,
+                         forcing_next::AbstractMatrix, Δ::AbstractMatrix)
     n     = g.num_nodes
-    n_rep = n ÷ length(l.postscale_q)
+    N     = length(l.postscale_q)
+    n_rep = n ÷ N
+    col(v) = reshape(v, N, 1)
+    mat(x) = reshape(x, N, n_rep)
+    pq, ph = col(l.postscale_q), col(l.postscale_h)
+    μq, σq = col(l.μ_q), col(l.σ_q)
+    μh, σh = col(l.μ_h), col(l.σ_h)
+    μiw, σiw, piw = col(l.μ_inwater), col(l.σ_inwater), col(l.postscale_inwater)
+    dt = l.dt
+    rb, smooth, soft = l.residual_bound, l.smooth_h_floor, l.h_floor_softness
+
+    s = mat(@view state[2:2, :])            # normalised river_h at t
+    f = mat(@view forcing_next[1:1, :])     # normalised inwater at t+1
+    d = mat(Δ)
+
+    # 1. backbone (implicit-Euler reservoir cascade), in physical storage space
+    rhs  = _mch_rhs_el.(s, f, pq, μh, σh, μiw, σiw, piw, dt)
+    S_bb = _mch_apply(l, l.P, l.P_batched, rhs, n, n_rep)
+    # 2. bounded residual + ≥ 0 depth floor (normalised depth at t+1)
+    hnew_fn = (S, dd, pq_, ph_, μh_, σh_) -> _mch_hnew_el(S, dd, pq_, ph_, μh_, σh_, rb, smooth, soft)
+    scaled_h_new = hnew_fn.(S_bb, d, pq, ph, μh, σh)
+    # 3. continuity readout of discharge (exact for the storage change above)
+    rhs2   = _mch_rhs2_el.(s, f, scaled_h_new, pq, μh, σh, μiw, σiw, piw, dt)
+    q_phys = _mch_apply(l, l.R, l.R_batched, rhs2, n, n_rep)
+    q_new  = _mch_qnorm_el.(q_phys, pq, μq, σq)
+    h_new  = (scaled_h_new .- μh) ./ σh
+    return vcat(reshape(q_new, 1, n), reshape(h_new, 1, n))
+end
+
+# Unfused path (CPU): one broadcast per elementwise operation, on `(1, n)` rows.
+function _mch_step_unfused(l::MuskingumContinuityHybrid, g::GNNGraph, state::AbstractMatrix,
+                           forcing_next::AbstractMatrix, Δ::AbstractMatrix)
+    n     = g.num_nodes
+    N     = length(l.postscale_q)
+    n_rep = n ÷ N
     tile(v) = _tile_node_const(v, n_rep, n)
+    row(M, Mb, x) = reshape(_mch_apply(l, M, Mb, reshape(x, N, n_rep), n, n_rep), 1, n)
     pq, ph = tile(l.postscale_q), tile(l.postscale_h)
     μq, σq = tile(l.μ_q), tile(l.σ_q)
     μh, σh = tile(l.μ_h), tile(l.σ_h)
@@ -931,7 +1023,7 @@ function (l::MuskingumContinuityHybrid)(g::GNNGraph, state::AbstractMatrix,
     I_next = (forcing_next[1:1, :] .* σiw .+ μiw) .* piw
 
     # 1. backbone (implicit-Euler reservoir cascade), in normalised depth space
-    S_bb  = _mch_apply(l, l.P, l.P_batched, S_curr .+ l.dt .* I_next, n, n_rep)
+    S_bb  = row(l.P, l.P_batched, S_curr .+ l.dt .* I_next)
     h_bb  = (S_bb ./ pq .- μh) ./ σh
     # 2. bounded residual + ≥ 0 depth floor
     h_pre = h_bb .+ l.residual_bound .* tanh.(Δ)
@@ -939,7 +1031,7 @@ function (l::MuskingumContinuityHybrid)(g::GNNGraph, state::AbstractMatrix,
     scaled_h_new = h_phys ./ ph
     S_new = pq .* scaled_h_new
     # 3. continuity readout of discharge (exact for the storage change above)
-    q_phys = _mch_apply(l, l.R, l.R_batched, I_next .- (S_new .- S_curr) ./ l.dt, n, n_rep)
+    q_phys = row(l.R, l.R_batched, I_next .- (S_new .- S_curr) ./ l.dt)
     q_phys = max.(0f0, q_phys)
     return vcat((q_phys ./ pq .- μq) ./ σq, (scaled_h_new .- μh) ./ σh)
 end

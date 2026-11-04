@@ -1127,16 +1127,25 @@ cost.
 Goal: cut kernel-launch count in the GPU-latency-bound regime; worth ~2× vs
 θ-KW since the hybrid runs two physics SpMMs per step.
 
-- [ ] `src/massbalance.jl` `MuskingumContinuityHybrid` forward (~L913) /
+- [x] `src/massbalance.jl` `MuskingumContinuityHybrid` forward (~L913) /
       `apply_formulation` (~L948): fuse the ~12 elementwise broadcasts (`S_curr`,
       `I_next`, `h_bb`, `h_pre`, `h_phys`, readout de/renormalise) into fewer
-      fused kernels.
-- [ ] Keep numerics bit-identical for the backbone-only path
+      fused kernels. (Done 2026-11-04 as `_mch_step_fused`: 5 scalar-function broadcasts over an
+      `(N, n_rep)` view with `(N, 1)` constants, no tiling; used for GPU arrays only, see below.)
+- [x] Keep numerics bit-identical for the backbone-only path
       (`mb_residual_bound=0`) used by the e26 model; preserve the K-clamp
-      (`MCH_K_MIN_DT`/`MCH_K_MAX_DT`) semantics.
-- [ ] **Acceptance:** `CUDA.@profile` shows reduced launch count/time for the
-      formulation step; `scripts/benchmark_rollout.jl` GPU per-member step
-      improves or holds; output arrays match pre-fusion within fp tolerance.
+      (`MCH_K_MIN_DT`/`MCH_K_MAX_DT`) semantics. (CPU: bit-identical, because CPU keeps the
+      unfused step `_mch_step_unfused`. GPU: fused values differ by <= 1.5e-6 absolute, gradients
+      by ~1e-7 relative, from the device `tanh`/`log1p` rounding; the K clamp is in the builder and
+      untouched.)
+- [ ] **Acceptance** (partly met 2026-11-04, RTX A1000 4 GB, machine not idle): output arrays
+      match pre-fusion within fp tolerance (met, CPU and GPU, B=1/3/8, hard and smooth floor,
+      values and gradients; test in `test/test_mb_hybrid.jl`). GPU step on the 323-node model
+      (`BenchmarkTools`, two runs): forward ~700 us -> ~110-300 us at B=8, forward+backward
+      2.2-6.1 ms -> 1.6-3.8 ms, GPU allocations 1475 -> 607 (forward); the timings are noisy and
+      the baseline/new runs were not interleaved. Fusing on the CPU made the Zygote backward ~40x
+      slower (0.8 -> 30 ms at B=8), hence the CPU/GPU split. Still open: `CUDA.@profile`
+      launch counts and `scripts/benchmark_rollout.jl` on an idle machine (and a >= 16 GB GPU).
 - Touch: `src/massbalance.jl` (`MuskingumContinuityHybrid` forward).
 
 ### Rec 4 — Re-baseline on the full domain (`sava_v081`, 8235 nodes)

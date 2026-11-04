@@ -2,6 +2,19 @@ This document serves as a concrete changelog of the code, summarizing briefly th
 
 ## 2026-11-04
 
+- **Hybrid elementwise step fused on the GPU (TODO computational performance, Rec 3).**
+        `MuskingumContinuityHybrid` now dispatches on the array type: GPU arrays run
+        `_mch_step_fused` (5 scalar-function broadcasts over an `(N, n_rep)` view with `(N, 1)`
+        per-node constants, no tiling, instead of ~17 elementwise kernels; new scalar
+        `_nonnegative_floor_el`), CPU arrays keep the original expressions
+        (`_mch_step_unfused`). Fusing on the CPU made the Zygote backward ~40x slower, so it is
+        not used there. CPU outputs and gradients are bit-identical to before; GPU values agree
+        within ~1.5e-6 (gradients ~1e-7 relative). The K clamp and residual bound are untouched.
+        RTX A1000, 323 nodes, B=8, machine not idle: forward ~700 us -> ~110-300 us, forward +
+        backward 2.2-6.1 ms -> 1.6-3.8 ms (noisy, not interleaved). `CUDA.@profile` and
+        `scripts/benchmark_rollout.jl` not re-run. Tests:
+        [test/test_mb_hybrid.jl](../test/test_mb_hybrid.jl).
+
 - **Training diagnostics gated to once per epoch (TODO computational performance, Rec 2).** New
         `TrainSettings.per_batch_diagnostics` (`[train]` key, default `false`, saved in
         `train_settings.toml`, missing key loads `false`; documented in both templates). The

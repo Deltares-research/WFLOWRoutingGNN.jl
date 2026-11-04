@@ -230,6 +230,43 @@ hy_graph(N = HY_N) = rand_graph(N, 2N)
         @test vec(S1) ≈ vec(Q) .* mb.K rtol = 1f-3
     end
 
+    @testset "fused elementwise step matches the unfused step (values and gradients)" begin
+        N  = HY_N
+        nf = length(hy_vars()["forcing"])
+        # CPU arrays take the unfused path; the fused path is the GPU path and is checked here
+        # against it by calling both implementations directly.
+        @test !WflowRoutingGNN._mch_fuse(zeros(Float32, 2, 2))
+        for (smooth, bound, B, batched) in ((false, 0.5, 1, false), (false, 0.0, 3, true),
+                                            (true, 0.5, 3, true), (false, 0.5, 3, false))
+            mb = hy_build(bound = bound, smooth = smooth)
+            mb = batched ? WflowRoutingGNN.precompute_batched(mb, B) : mb
+            n  = N * B
+            g  = hy_graph(n)
+            Random.seed!(11)
+            state = vcat(randn(Float32, 1, n), 1f0 .+ 0.5f0 .* randn(Float32, 1, n))
+            fnext = randn(Float32, nf, n)
+            Δ     = 2f0 .* randn(Float32, 1, n)
+            fused   = WflowRoutingGNN._mch_step_fused(mb, g, state, fnext, Δ)
+            unfused = WflowRoutingGNN._mch_step_unfused(mb, g, state, fnext, Δ)
+            @test size(fused) == size(unfused) == (2, n)
+            @test fused ≈ unfused rtol = 1f-5 atol = 1f-6
+            @test mb(g, state, fnext, Δ) == unfused      # CPU dispatches to the unfused step
+            gf = Flux.gradient((s, f, d) -> sum(abs2, WflowRoutingGNN._mch_step_fused(mb, g, s, f, d)),
+                               state, fnext, Δ)
+            gu = Flux.gradient((s, f, d) -> sum(abs2, WflowRoutingGNN._mch_step_unfused(mb, g, s, f, d)),
+                               state, fnext, Δ)
+            for (a, b) in zip(gf, gu)
+                @test a ≈ b rtol = 1f-4 atol = 1f-5
+            end
+        end
+        # scalar floor used inside the fused kernel is the vector floor, element by element
+        x = Float32[-3, -0.2, 0, 1e-3, 0.4, 7, 120]
+        for smooth in (false, true)
+            @test WflowRoutingGNN._nonnegative_floor_el.(x, smooth, 0.05f0) ==
+                  WflowRoutingGNN._nonnegative_floor(x, smooth, 0.05f0)
+        end
+    end
+
     @testset "q is a readout: the encoder never sees the q row" begin
         mb    = hy_build()
         model = hy_model(mb)
