@@ -1,5 +1,22 @@
 This document serves as a concrete changelog of the code, summarizing briefly the changes of each commit.
 
+## 2026-11-04
+
+- **Concrete adjacency types in the hot forward path (TODO computational performance, Rec 1).**
+        `SparseConv` (`A`, `A_batched`), `ThetaKinematicWave` (`A_routing`, `A_routing_batched`)
+        and `MuskingumContinuityHybrid` (`P`, `R`, `P_batched`, `R_batched`) now carry the sparse
+        matrices as type parameters (`SA`, `SB`) instead of `AbstractMatrix{Float32}` fields, so
+        the SpMM dispatch is resolved at compile time. The parameters are inferred by the existing
+        constructors, and the `Flux.gpu` / `Flux.cpu` / `precompute_batched` rebuilds pick up the
+        new matrix types (`SparseMatrixCSC` ↔ `CuSparseMatrixCSR`, `Nothing` → batched);
+        numerics unchanged. `scripts/typecheck_forward.jl` on the 323-node hybrid model (CPU):
+        `SparseConv` and `apply_formulation` `Body::ANY` → `Body::Matrix{Float32}`;
+        `SparseConv` forward 18 → 12 allocs, `apply_formulation` 71 → 48 allocs; min times
+        unchanged within noise (~315-350 µs and ~37 µs, machine not idle). `decoder_delta` and
+        the top-level forward stay `Body::ANY` (`Union{Dense,Chain}` encoder/decoder fields).
+        GPU path not run locally. Test: concrete-type check in
+        [test/test_gnn.jl](../test/test_gnn.jl).
+
 ## 2026-10-26
 
 - **Residual saturation diagnostic for the hybrid (TODO §3j).** After the analyze stage's

@@ -189,6 +189,21 @@ end
         @test !m_base.augment_mb
     end
 
+    @testset "adjacency fields have concrete types (type-stable forward)" begin
+        sc = m_base.processor.layers[1]
+        @test isconcretetype(typeof(sc))
+        @test isconcretetype(fieldtype(typeof(sc), :A))
+        @test isconcretetype(fieldtype(typeof(sc), :A_batched))   # Nothing
+        @test isconcretetype(typeof(m_base.mass_balance))
+        @test isconcretetype(fieldtype(typeof(m_base.mass_balance), :A_routing))
+        # precompute_batched rebuilds the struct with concrete batched types
+        mb_b = WflowRoutingGNN.precompute_batched(m_base.mass_balance, 2)
+        sc_b = WflowRoutingGNN.precompute_batched(sc, 2)
+        @test isconcretetype(typeof(mb_b)) && isconcretetype(typeof(sc_b))
+        @test !isnothing(mb_b.A_routing_batched) && !isnothing(sc_b.A_batched)
+        @test Flux.cpu(sc_b) isa typeof(sc_b)
+    end
+
     g = rand_graph(N, GNN_N_EDGES,
                    ndata = (state   = rand(Float32, GNN_N_STATE,   N),
                             forcing = rand(Float32, GNN_N_FORCING, N)))

@@ -293,14 +293,19 @@ a pre-computed block-diagonal has been stored (via `precompute_batched`):
 
 Use `precompute_batched(model, B)` to enable the fast GPU batching path.
 """
-struct SparseConv{M <: AbstractMatrix{Float32}, V <: AbstractVector{Float32}, F} <: GNNLayer
+struct SparseConv{M <: AbstractMatrix{Float32}, V <: AbstractVector{Float32}, F,
+                  SA <: AbstractMatrix{Float32},
+                  SB <: Union{Nothing, AbstractMatrix{Float32}}} <: GNNLayer
+    # `SA` / `SB`: concrete, device-dependent types of `A` / `A_batched`
+    # (`SparseMatrixCSC` on CPU, `CuSparseMatrixCSR` on GPU; `SB = Nothing` until
+    # `precompute_batched`). Concrete field types keep the forward type-stable.
     W_self     :: M
     W_neigh    :: M
     bias       :: V
     σ          :: F
-    A          :: AbstractMatrix{Float32}                  # single-graph (N×N); device-appropriate
-    A_batched  :: Union{Nothing, AbstractMatrix{Float32}}  # block-diagonal (B·N × B·N), or nothing
-    batch_size :: Int                                       # B for A_batched; 0 = no precomputation
+    A          :: SA   # single-graph (N×N); device-appropriate
+    A_batched  :: SB   # block-diagonal (B·N × B·N), or nothing
+    batch_size :: Int  # B for A_batched; 0 = no precomputation
 end
 
 Flux.@layer SparseConv trainable=(W_self, W_neigh, bias)

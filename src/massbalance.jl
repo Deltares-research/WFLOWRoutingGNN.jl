@@ -77,7 +77,9 @@ Fields (all per-node constants, not optimised):
 - `smooth_h_floor`: if `true`, uses a smooth non-negative floor for `h_phys_new`
 - `h_floor_softness`: smooth-floor softness in physical meters (`> 0`)
 """
-struct ThetaKinematicWave{V <: AbstractVector{Float32}} <: MassBalanceFormulation
+struct ThetaKinematicWave{V <: AbstractVector{Float32},
+                          SA <: AbstractMatrix{Float32},
+                          SB <: Union{Nothing, AbstractMatrix{Float32}}} <: MassBalanceFormulation
     postscale_q       :: V
     postscale_h       :: V
     ph_over_pq        :: V   # postscale_h ./ postscale_q — precomputed constant
@@ -89,9 +91,9 @@ struct ThetaKinematicWave{V <: AbstractVector{Float32}} <: MassBalanceFormulatio
     σ_inwater         :: V
     postscale_inwater :: V   # per-node inflow → m³/s multiplier (upstream area, or ones)
     dt                :: Float32
-    A_routing         :: AbstractMatrix{Float32}  # (N×N) upstream adjacency, no self-loops
-    A_routing_batched :: Union{Nothing, AbstractMatrix{Float32}}  # block-diagonal (B·N×B·N)
-    batch_size        :: Int                                       # B for A_routing_batched; 0 = none
+    A_routing         :: SA   # (N×N) upstream adjacency, no self-loops
+    A_routing_batched :: SB   # block-diagonal (B·N×B·N), or nothing
+    batch_size        :: Int  # B for A_routing_batched; 0 = none
     θ                 :: Float32                                    # implicitness weight ∈ [0,1]
     smooth_h_floor    :: Bool
     h_floor_softness  :: Float32
@@ -689,7 +691,9 @@ Fields: per-node constants as in [`ThetaKinematicWave`](@ref) plus `K` [s],
 `contraction = 1/(1 + dt/K)` (diagonal of `P`), `P`, `R = (I−A)⁻¹`, their batched
 counterparts, `residual_bound`, and the smooth-floor settings.
 """
-struct MuskingumContinuityHybrid{V <: AbstractVector{Float32}} <: MassBalanceFormulation
+struct MuskingumContinuityHybrid{V <: AbstractVector{Float32},
+                                 SA <: AbstractMatrix{Float32},
+                                 SB <: Union{Nothing, AbstractMatrix{Float32}}} <: MassBalanceFormulation
     postscale_q       :: V
     postscale_h       :: V
     ph_over_pq        :: V
@@ -703,10 +707,10 @@ struct MuskingumContinuityHybrid{V <: AbstractVector{Float32}} <: MassBalanceFor
     K                 :: V   # reservoir time constant per node [s]
     contraction       :: V   # 1/(1 + dt/K): diagonal (= spectrum) of P
     dt                :: Float32
-    P                 :: AbstractMatrix{Float32}   # (N×N) backbone operator
-    R                 :: AbstractMatrix{Float32}   # (N×N) readout operator (I − A)⁻¹
-    P_batched         :: Union{Nothing, AbstractMatrix{Float32}}
-    R_batched         :: Union{Nothing, AbstractMatrix{Float32}}
+    P                 :: SA   # (N×N) backbone operator
+    R                 :: SA   # (N×N) readout operator (I − A)⁻¹
+    P_batched         :: SB
+    R_batched         :: SB
     batch_size        :: Int
     residual_bound    :: Float32
     smooth_h_floor    :: Bool

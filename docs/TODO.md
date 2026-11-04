@@ -1072,21 +1072,25 @@ not source inspection.
 Goal: eliminate runtime dispatch in the hot path by making stored sparse
 matrices concrete type parameters.
 
-- [ ] `src/gnn.jl` `SparseConv` (~L296-304): change `A::AbstractMatrix{Float32}`
+- [x] `src/gnn.jl` `SparseConv` (~L296-304): change `A::AbstractMatrix{Float32}`
       and `A_batched::Union{Nothing,AbstractMatrix{Float32}}` to type parameters,
       e.g. `SparseConv{M<:AbstractMatrix{Float32}, Mb, W, V, F}` with `A::M`,
       `A_batched::Mb` (`Mb<:Union{Nothing,AbstractMatrix{Float32}}`).
-- [ ] `src/massbalance.jl` `ThetaKinematicWave` (~L80): same treatment for
+- [x] `src/massbalance.jl` `ThetaKinematicWave` (~L80): same treatment for
       `A_routing` / `A_routing_batched`.
-- [ ] `src/massbalance.jl` `MuskingumContinuityHybrid` (~L697): same for `P`,
+- [x] `src/massbalance.jl` `MuskingumContinuityHybrid` (~L697): same for `P`,
       `R`, `P_batched`, `R_batched`.
-- [ ] Verify the `Flux.gpu`/`Flux.cpu` overloads and `@functor`/`@layer
+- [x] Verify the `Flux.gpu`/`Flux.cpu` overloads and `@functor`/`@layer
       trainable=(…)` still reconstruct correctly after device moves (the concrete
       param must update `SparseMatrixCSC` → `CuSparseMatrixCSR`). Rebuild the
       struct rather than mutate.
-- [ ] Confirm constructors still infer the parameter from the passed matrix (no
+- [x] Confirm constructors still infer the parameter from the passed matrix (no
       manual type args at call sites in `src/run.jl` / `src/pipeline.jl`).
-- [ ] **Acceptance:** `scripts/typecheck_forward.jl` `Body::ANY` → concrete for
+- [ ] **Acceptance** (type-stability part met 2026-11-04: `SparseConv` and `apply_formulation`
+      `Body::ANY` → `Body::Matrix{Float32}`, red `getproperty(l, :A)` gone, allocs 18 → 12 and
+      71 → 48; CPU min times unchanged within noise, so no CPU wall-clock gain at 323 nodes. Still
+      open: rollout + inference_vs_train re-run on an idle machine, and the GPU path
+      (`CuSparseMatrixCSR`) is untested locally): `scripts/typecheck_forward.jl` `Body::ANY` → concrete for
       **both** `SparseConv` forward and hybrid `apply_formulation`; red
       `getproperty(l, :A)::ABSTRACTMATRIX` gone. Alloc drop vs baseline
       (`SparseConv` 18 allocs / 331 KB / 316 µs; `apply_formulation` 71 allocs /
@@ -1164,15 +1168,17 @@ Goal: real surrogate-vs-Wflow number + test the `R`-readout scaling hypothesis
   `neigh`/`net_flux`/`q_new`/`h_new`/`Δ`. One `SparseConv` forward measures
   **18 allocs / 331 KB / ~289 µs** (323-node CPU graph). Paid every layer,
   every step, in both rollout and training.
-- [ ] Parameterise the adjacency field on `SparseConv`: add type params
+- [x] Parameterise the adjacency field on `SparseConv`: add type params
       `SA<:AbstractMatrix{Float32}` (currently the struct is parametric only on
       `W_self`/`W_neigh`/`bias`/`σ`, not `A`) and `SB` (covers
       `Nothing`/concrete) so `A::SA; A_batched::SB`. Update the
       `Flux.gpu`/`Flux.cpu` overloads and `precompute_batched` to preserve the
       concrete types.
-- [ ] Same treatment for `ThetaKinematicWave.A_routing` / `A_routing_batched`
+- [x] Same treatment for `ThetaKinematicWave.A_routing` / `A_routing_batched`
       (currently `AbstractMatrix{Float32}` / `Union{Nothing,AbstractMatrix}`).
-- [ ] Verify the fix: `@code_warntype` red→blue (no `::ANY` on the layer and
+- [x] Verify the fix (layer and `apply_formulation` blue; the top-level `WflowGNN` forward and
+      `decoder_delta` still `Body::ANY` because `encoder`/`decoder` are `Union{Dense,Chain}` fields,
+      outside Rec 1): `@code_warntype` red→blue (no `::ANY` on the layer and
       top-level `WflowGNN` forwards) and BenchmarkTools allocs drop, via
       `scripts/typecheck_forward.jl` before/after.
 - [ ] Re-run `scripts/benchmark_rollout.jl` +
