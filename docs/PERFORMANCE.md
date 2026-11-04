@@ -16,7 +16,141 @@ Model unless noted: `experiments/test_sava_v081`, 8235 nodes, hidden 64,
 
 ---
 
-# STATUS AS OF 21-10-2026 (restructuring acceptance gate R1-R7 + R5b)
+# STATUS AS OF 04-11-2026 (post-restructure r1-r7 re-assessment; muskingum_continuity hybrid)
+
+## SUMMARY
+
+**When / code state.** Benchmarks run 04-11-2026 against `HEAD = 3b0cad8`
+(*"bug fix movie plot; update docs"*). This is a re-assessment after the
+`r1`–`r7` restructure (`ec3618a`…`8f6bcce`), the new `MuskingumContinuityHybrid`
+mass-balance formulation (`2c9bb24`), the new input-normalisation layer
+(`ecefd2e`), and the configurable K-clamp (`f7a8c4b`). The forward pass is now
+split into `decoder_delta` (encode→process→decode) + `apply_formulation`
+(physics); `WflowGNN` is parametric on the formulation type
+(`WflowGNN{M<:MassBalanceFormulation}`).
+
+**Device / specs.**
+
+| | |
+|---|---|
+| CPU | 12th Gen Intel Core i7-12800HX, 31.5 GB RAM |
+| GPU | NVIDIA RTX A1000 Laptop, **4 GB VRAM** (small) |
+| Julia | 1.12.6 · CUDA functional = true |
+
+**Model benchmarked.**
+`experiments/sava_small_v081_e26_backbone_only/…_hps01_s01` — **323 nodes**,
+hidden 64, **8** `SparseConv` layers, `mlp_layers=2`,
+`mb_formulation="muskingum_continuity"` (backbone only, `mb_residual_bound=0`),
+`mb_K_min_dt=0.01`. Chosen as the most recent trained run that loads cleanly
+under the restructured `load_prep`/`load_model` API. `sava_v081` (8235 nodes)
+still does not fit the 4 GB laptop GPU. **Not comparable to the archived 8235-node
+/ 3-layer figures**, and not directly comparable to the 02-09 `θ`-kinematic-wave
+numbers below (different, heavier formulation).
+
+Persisted artefacts:
+[experiments/sava_small_v081_e26_backbone_only/sava_small_v081_e26_backbone_only_hps01_s01/metrics/performance.toml](../experiments/sava_small_v081_e26_backbone_only/sava_small_v081_e26_backbone_only_hps01_s01/metrics/performance.toml)
+(`rollout_benchmark`, `inference_vs_train_benchmark`,
+`training_diagnostic_overhead` tables).
+
+### Inference / rollout (the surrogate-decision number)
+
+Per-timestep, per-member wall time (median), 200-step window, B=16 ensemble:
+
+| Device | Single rollout | Ensemble (B=16), per member | Per-member speedup |
+|---|---|---|---|
+| GPU | **7.73 ms/step** | **0.678 ms/step/member** | **11.39×** |
+| CPU | 15.19 ms/step | 9.97 ms/step/member | 1.52× |
+
+### Inference vs training step (horizon 1, 40 reps, median ms)
+
+| Device | forward | rollout step | fwd+bwd | full train step | grad/fwd | train/fwd |
+|---|---|---|---|---|---|---|
+| GPU | 7.19 | 6.93 | 44.03 | 52.28 | 6.12× | 7.27× |
+| CPU | 18.28 | 15.08 | 14.84 | 14.63 | 0.81× | 0.80× |
+
+(The CPU `fwd < fwd+bwd` ordering is inverted by BLAS-thread contention and
+large run-to-run variance at 323 nodes — the CPU forward `std` is 30 ms on an
+18 ms median; treat CPU absolute numbers as indicative only.)
+
+## IMPROVEMENTS
+
+- **GPU ensemble per-member speedup rose to 11.39×** (was 6.78× on 02-09 with
+  the θ-KW model). The block-diagonal SpMM batching path amortises the fixed
+  per-launch cost over 16 members even more effectively now that each step does
+  more arithmetic (two physics SpMMs — see DEGRADED). `gpu_single` 7.73 ms →
+  `gpu_ensemble` 0.678 ms/member.
+- **Pushforward / detached rollout gradient implemented** (`rollout_grad ∈
+  {:full_bptt, :detached, :pushforward}` in `loss_function`), closing TODO §3.
+  `:detached`/`:pushforward` drop the BPTT graph retention, which is the lever
+  for deep-horizon training memory/speed.
+- **hpar-search GPU hygiene**: `GC.gc()` + `CUDA.reclaim()` after each run
+  (addresses the earlier GPU-memory accumulation / OOM risk).
+
+## DEGRADED
+
+- **Absolute per-step cost is higher than the θ-KW model** because
+  `MuskingumContinuityHybrid` does **two** sparse solves per step (the backbone
+  operator `P` and the continuity readout `R = (I−A)⁻¹`, `nnz(P)=10163`) plus a
+  reservoir update and ~12 elementwise broadcasts, versus one SpMM in θ-KW. This
+  is an intended accuracy/stability trade, not a regression to fix — but it
+  makes the per-step physics a larger share of the budget and raises the value
+  of fusing those broadcasts (RECOMMENDATIONS §7).
+
+## HYPOTHESES
+
+- **(Evidence) The abstract adjacency fields still cause type instability in the
+  hot path — now in two layers.** `scripts/typecheck_forward.jl` on this model:
+  `fieldtype(SparseConv, :A) = AbstractMatrix{Float32}` and
+  `fieldtype(MuskingumContinuityHybrid, :P/:R) = AbstractMatrix{Float32}` though
+  the stored values are concrete `SparseMatrixCSC`. `@code_warntype` shows
+  `Body::ANY` with red `getproperty(l, :A)::ABSTRACTMATRIX{FLOAT32}` for the
+  `SparseConv` forward **and** `Body::ANY` for the hybrid `apply_formulation`.
+  Measured allocation fingerprints (size-independent ⇒ runtime dispatch):
+  `SparseConv` forward **18 allocs / 331 308 bytes / min 316 µs**;
+  `apply_formulation` **71 allocs / 28 167 bytes / min 37.5 µs** (323-node CPU).
+  `WflowGNN{M}` itself is now type-stable at the top level, but the inner SpMM
+  wrappers are not. This is paid every layer, every step, in rollout and
+  training.
+- **(Evidence) Per-batch training diagnostics remain a large logging-only tax.**
+  `scripts/diag_overhead.jl` (B=8, horizon 1): the three diagnostic forwards
+  (`one_step_loss` unconditional + `loss_components` + `mb_amplification` when a
+  mass balance is present) cost **157.1 ms CPU / 16.6 ms GPU** vs a real train
+  step of **244.7 ms CPU / 53.97 ms GPU** → **39.1 % (CPU) / 23.5 % (GPU)** of
+  every batch. For the hybrid, `loss_components` dominates (82.2 ms CPU) and
+  `mb_amplification` is ~free (0.003 ms). The fraction is lower than the 02-09
+  θ-KW figure (50/62 %) only because the heavier hybrid train step grew the
+  denominator; the diagnostics themselves did not get cheaper.
+- **(Speculation) The two physics SpMMs are not yet the bottleneck at 323 nodes**
+  but will scale worse than the processor on the 8235-node domain, where `R`
+  (an accumulation operator, denser than `A`) has many more non-zeros. Needs the
+  §6 re-baseline on a ≥16 GB GPU to confirm.
+
+## RECOMMENDATIONS
+
+Priority order (mission: 1 rollout, 2 training). All are behind the existing
+A/B scripts (`typecheck_forward.jl`, `diag_overhead.jl`,
+`benchmark_inference_vs_train.jl`, `benchmark_rollout.jl`).
+
+1. **Parameterise the adjacency fields (highest-confidence, both devices).**
+   Make `SparseConv.A`/`A_batched` and `MuskingumContinuityHybrid.P`/`R`/
+   `P_batched`/`R_batched` (and `ThetaKinematicWave.A_routing`/`_batched`)
+   concrete type parameters, so `@code_warntype` goes red→blue and the
+   per-forward dispatch allocations drop. Expect the clearest win on CPU
+   rollout/training (dynamic dispatch is pure overhead there) and a smaller but
+   real GPU gain. See TODO §4.
+2. **Gate per-batch diagnostics to once-per-epoch** behind a `TrainSettings`
+   toggle. ~1.3–1.6× shallow-horizon training speedup at zero accuracy cost.
+   See TODO §5.
+3. **Fuse the hybrid's elementwise broadcasts** (`S_curr`, `I_next`, `h_bb`,
+   `h_pre`, `h_phys`, readout de/renormalise — ~12 broadcasts) into fewer
+   kernels; profile with `CUDA.@profile`. Now worth more than for θ-KW because
+   the hybrid has twice the physics. See TODO §7.
+4. **Re-baseline on `sava_v081` (8235 nodes) on a ≥16 GB GPU** for the real
+   surrogate-vs-Wflow number and to confirm the `R`-readout scaling hypothesis.
+   See TODO §6.
+
+---
+
 
 Before/after on the same machine (RTX A1000 4 GB, Julia 1.12.6, identical `Manifest.toml`),
 baseline = `829c432` (pre-restructure, separate worktree), after = `a8b4cba` + uncommitted R5b.

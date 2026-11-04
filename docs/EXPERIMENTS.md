@@ -6,31 +6,43 @@ Experiment configs live under `experiments/`. Newest at the top.
 
 # PROPOSED
 
-> **✔ HEADWATER `river_h` — `mb_residual_bound` KNEE FOUND AT 6.0; ARC CLOSED (E17→E20,
-> 2026-10-28/29).** E17 (12-cell box) refuted the K-floor hypothesis (any `mb_K_min_dt > 0.05`
-> is catastrophic — a longer reservoir time constant makes the backbone over-store *more*;
-> h-NSE → −10⁴, q collapses) and showed `mb_sigma_h_floor` is inert (< 0.015), isolating the
-> **decoder residual cap** as the one live knob. E19 then swept `{1.0,1.5,2.0}` (monotone
-> 0.559 → 0.767 → 0.880, no plateau) and **E20 extended to `{2.5,4.0,6.0,8.0}` and found the
-> knee: `mb_residual_bound = 6.0`** (river_h NSE 0.9415 → 0.9909 → **0.9934** → 0.9925; both
-> headwater `h peak_err` and past-horizon `peak_ratio` best at 6.0 then regress at 8.0; every
-> guardrail monotone-clean — pooled q KGE 0.9987, `frac_gt2` 0, `backbone_rho_max` flat 0.5585).
-> river_h spatial-median NSE rose **0.230 → 0.9934** across the arc purely by widening the cap.
+> **✔✔ HEADWATER `river_h` — SOLVED at source by lowering `mb_K_min_dt`, SMALL *and* FULL domain
+> (E17→E25, refined 2026-11-04).** The arc: E17 refuted *raising* the K-floor and E19/E20 found the
+> residual-cap knee (`mb_residual_bound = 6.0`, small-domain river_h NSE 0.230 → 0.9934), but E20/E21
+> left a headwater tail of over-predicting nodes with the **negative** cap saturated. A model-free
+> backbone-demand estimator traced this to the `K`-floor clamping 67–69 % of nodes *up* (forcing
+> the backbone to over-store). **E22 confirmed LOWERING `mb_K_min_dt` fixes it at the source** on
+> sava_small (`0.05 → 0.01` repairs all five pathological nodes, `frac_cap_neg` 0.045 → 0.0003),
+> **E23 confirmed it SCALES to the full 8235-node domain** (`0.05 → 0.01`, river_h NSE 0.577 → 0.857),
+> and **E25 refined the full-domain floor to `0.002`** (estimator-sized knee) — lifting the per-node
+> river_h NSE **mean 0.465 → 0.718, p10 0.475 → 0.563, frac < 0 4.5 % → 1.03 %** and collapsing the
+> three named floored survivors (node 2614 hNSE −3.99 → 0.98, 4685 −1.68 → 0.82, 5527 −19.85 → 0.90),
+> with `frac_cap_neg` 0.015 → 0.0013 and the over-drain guardrail clean throughout (`frac_cap_pos` 0,
+> q KGE / `rho_max` unchanged). **The headwater problem is closed on both domains.**
 >
-> **Current working base: `mb_residual_bound = 6.0`**; `mb_K_min_dt = 0.05`, `mb_sigma_h_floor
-> = 2.5` confirmed optimal.
+> **Current working base — small: `mb_K_min_dt = 0.01`, `mb_residual_bound = 6.0`; full:
+> `mb_K_min_dt = 0.002`, `mb_residual_bound = 8.0`**, `mb_sigma_h_floor = 2.5`. (E17's refutation
+> only applied to *raising* the floor; *lowering* it is a pure gain at both scales.)
 >
-> **→ NEXT (two tracks).** (1) **Promote bound = 6.0 to a single-seed full `sava_v081` confirm**
-> (as E18) to check the headwater gain scales. (2) **Architectural follow-up — asymmetric
-> residual.** A model-free, no-training estimator (teacher-forced one-step backbone demand
-> `h_true_norm[t+1] − backbone_step(h_true[t], I[t+1])`) shows the correction is strongly
-> one-sided: positive demand never exceeds ~1.15 while the negative recession tail reaches −88
-> (p99 = −14.9). Symmetric `ρ_max` wastes positive headroom and under-covers the negative tail,
-> so replacing `ρ_max·tanh(Δ)` with an **asymmetric** residual (small +, large −, data-set from
-> the demand quantiles) is the concrete lever to close the node-21-class tail. The estimator is
-> validated (per-node p99 demand ↔ actual `frac_cap_neg` r = 0.70; deep-neg demand ↔ peak h-bias
-> r = 0.84) and should be re-run on the full-domain prep before fixing any promotion bound,
-> since the demand distribution is regime-dependent.
+> **→ NEXT (optional cleanup, no longer blocking).** (a) **Bound re-reduction A/B on the full
+> domain** — E23/E25 held bound at 8.0 as a control; with the floor fix in place the negative cap is
+> now used on only 0.13 % of steps (E25 `frac_cap_neg` 0.0013), so dropping full-domain bound 8.0 →
+> ~6.0 (matching the small base) should be a free simplification. (b) **Promote the 150-ep short
+> curriculum (E24) to the full domain** after re-checking deep-horizon stability on the 8235-node
+> graph. (c) One residual outlier remains (min node NSE −155 at E25, 1 % of nodes < 0) — far smaller
+> than E21's tail, but worth a per-node look if it clusters.
+>
+> **✔ E25 (DONE, 2026-11-04) — the `0.002` floor refinement landed exactly as the estimator
+> predicted.** See COMPLETED. Adopted as the full-domain base.
+>
+> **✔ E26 (DONE, 2026-11-03) — pure-backbone ablation quantifies what the residual buys.** See
+> COMPLETED. Stability is 100 % physics (`backbone_rho_max` identical with/without residual on both
+> domains); the residual's job is river_h (median NSE 0.0525 → 0.857 full, 0.565 → 0.997 small) plus
+> q-peaks at scale (peak_ratio 0.573 → 1.008 full) — and its value grows sharply with difficulty.
+>
+> **Deprioritised — asymmetric residual (TODO §3k).** The floor fix **SUBSTITUTES** for the
+> asymmetric redesign at both scales (`frac_cap_neg` collapsed, `frac_cap_pos` already 0, so no
+> one-sided tail remains to chase). Keep §3k queued only as a fallback.
 >
 > **Pre-E20 working base (superseded): `mb_residual_bound = 1.0`**; `mb_K_min_dt = 0.05`,
 > `mb_sigma_h_floor = 2.5` confirmed optimal.
@@ -47,6 +59,11 @@ Experiment configs live under `experiments/`. Newest at the top.
 > *stability*, not 1-step accuracy. Conclusion: do **not** touch the loss for h; the schedule is
 > likely over-long (a shortening probe could cut compute at ~no accuracy cost) but that is a
 > compute question, not an h-skill lever. The only thing that has ever moved h is the cap.
+> **✔ RESOLVED (E24, 2026-11-01):** the over-long diagnosis is confirmed — a fixed-budget curriculum
+> sweep shows the 300-ep schedule halves to **150 ep at identical skill** (and the deep rollout
+> phases drop to max-4 for free; only *stability* was ever at stake, and even that is supplied by the
+> backbone, not the curriculum). New small-domain schedule: the **150-ep short ladder**.
+
 >
 > **✔✔ THE `river_h` BINDING FAILURE IS RESOLVED (E15, 2026-10-25).** The
 > `muskingum_continuity` B/C-hybrid formulation — carried storage `h` advanced by a
@@ -111,6 +128,242 @@ Experiment configs live under `experiments/`. Newest at the top.
 
 # COMPLETED
 
+> **★★ E25 (2026-11-04) — the full-domain `mb_K_min_dt` floor refined to 0.002; the residual tail
+> predicted by the model-free estimator is cleaned out — `sava_v081_e25_fulldomain_kmin002`
+> (slurm-286487).** Single-seed, single-variable A/B vs E23: `mb_K_min_dt 0.01 → 0.002`, everything
+> else frozen (bound 8.0, E23 as-run LR). The estimator on the E23 prep had sized the knee at exactly
+> 0.002 (floored-set median neg-|demand|p99 −43 %, 461 nodes materially helped, 100 % floored-at-0.01,
+> zero collateral, over-drain inert). The retrain confirms it.
+>
+> | metric | E23 (floor 0.01) | **E25 (floor 0.002)** |
+> |------|------|------|
+> | spatial-median river_h NSE | 0.857 | **0.868** |
+> | per-node river_h NSE — mean | 0.465 | **0.718** |
+> | per-node river_h NSE — p10 | 0.475 | **0.563** |
+> | per-node river_h NSE — p25 / median | — / 0.858 | 0.735 / 0.867 |
+> | per-node river_h NSE — p90 / max | 0.978 / — | 0.979 / 0.997 |
+> | frac of nodes with NSE < 0 | 4.5 % | **1.03 %** |
+> | per-node river_h NSE — min | −63.8 | −155.3 |
+> | `frac_cap_neg` (neg-cap saturation) | 0.015 | **0.0013** |
+> | `frac_cap_pos` (over-drain guard) | 0.0 | **0.0** |
+> | fixed-30d RMSE | 70.4 | **69.9** |
+> | q pooled KGE | 0.952 | 0.952 |
+> | q peak_ratio | 1.008 | 0.989 |
+> | volume_pbias | −3.13 % | −3.04 % |
+> | `backbone_rho_max` | 0.8455 | 0.8455 |
+>
+> **The tail lifts, the aggregate barely moves — exactly the expected signature of a targeted
+> floor fix.** Spatial-median river_h NSE only nudges 0.857 → 0.868 (most nodes were already fine),
+> but the *per-node tail* is transformed: mean 0.465 → **0.718** (+0.25), p10 0.475 → 0.563, and the
+> fraction of nodes with NSE < 0 drops **4.5 % → 1.03 %** (4.4× fewer bad nodes). The three named
+> floored-survivor nodes the estimator flagged **collapse to excellent** (per-node river_h NSE, read
+> from the validation NetCDF via the prep grid map): node **2614 −3.99 → 0.98**, **4685 −1.68 →
+> 0.82**, **5527 −19.85 → 0.90** (control node 21, unfloored, 0.923 → 0.956 — benign). `frac_cap_neg`
+> collapses another 11× (0.015 → 0.0013 — the negative cap is now essentially unused), and the
+> **over-drain failure mode again never materialises** (`frac_cap_pos` = 0, `volume_pbias`
+> −3.13 → −3.04 %), confirming the estimator's "lowering K is a pure gain" prediction a second time.
+> q is untouched (pure continuity readout: KGE 0.952 flat, peak_ratio 0.989), fixed-horizon RMSE
+> improves slightly, and `backbone_rho_max` is identical at 0.8455 (the floor never reaches the
+> large-K nodes that set stability). One worse single outlier remains (min −155 vs −63.8) but overall
+> the tail is hugely lifted. **ADOPT `mb_K_min_dt = 0.002` as the full-domain base.**
+
+> **★ E26 (2026-11-03) — PURE-BACKBONE ablation (`mb_residual_bound = 0`): what the learned
+> residual actually buys, and how its value scales with domain difficulty —
+> `sava_small_v081_e26_backbone_only` (small, local) + `sava_v081_e26_backbone_only` (full,
+> slurm-286118).** Both runs clone the adopted hybrid base (small: E24/E22, bound 6.0; full: E23,
+> bound 8.0) and set `mb_residual_bound = 0.0`, which makes the decoder term `ρ_max·tanh(Δ) ≡ 0`
+> — the GNN output is multiplied by zero, the gradient to every learned parameter is identically
+> zero, so the prediction is the **bare implicit-Euler reservoir cascade + exact-continuity q
+> readout + non-learned q≥0 / depth≥0 floors**, with NO learned correction (`epochs = 1`,
+> strategy `[1]/[1]`, just to materialise a checkpoint; `residual_saturation` metrics are
+> meaningless at bound 0 — decoder at random init, ×0).
+>
+> | metric | **small** backbone | small hybrid (E24) | **full** backbone | full hybrid (E23) |
+> |------|------|------|------|------|
+> | spatial-median river_h NSE | 0.565 | **0.997** | **0.0525** | **0.857** |
+> | per-node river_h NSE — median | 0.565 | — | 0.052 | 0.858 |
+> | per-node river_h NSE — p90 / max | 0.663 / 0.784 | — | 0.389 / 0.916 | 0.978 / — |
+> | per-node river_h NSE — min / mean | −19.9 / — | — | −607.5 / −1.52 | −63.8 / +0.465 |
+> | frac of nodes river_h NSE < 0 | 6.8 % | — | **45.4 %** | 4.5 % |
+> | pooled q KGE | 0.9963 | 0.9989 | 0.8605 | 0.952 |
+> | q peak_ratio | 0.861 | — | **0.573** | 1.008 |
+> | per-node q NSE median / frac<0 | 0.9997 / — | — | 0.980 / 0 % | — |
+> | `backbone_rho_max` | 0.5585 | 0.5585 | 0.8455 | 0.8455 |
+> | `rollout_contraction` | 0.082 | — | 0.104 | — |
+> | `volume_pbias` | 1.65 % | — | 2.90 % | −3.13 % |
+>
+> **Three clean conclusions.** (1) **Stability is 100 % physics, both domains.** `backbone_rho_max`
+> is *identical* with and without the residual (0.5585 small, 0.8455 full — same operator `P`), and
+> the free rollout is strongly contractive (ρ̂ 0.08 / 0.10). This nails the E24 insight: the
+> contracting backbone — not the curriculum, not the residual — supplies rollout stability. (2)
+> **q is mostly physics on the easy domain, but peaks need the residual at scale.** On the small
+> domain q is essentially all physics (KGE 0.9963 ≈ 0.9989); on the full domain the backbone still
+> gets q median-NSE 0.98 for free, but its `peak_ratio` collapses to **0.573** — it badly
+> under-predicts discharge peaks basin-wide, and the residual recovers that (0.573 → 1.008). (3)
+> **river_h is the residual's real job, and that job GROWS with difficulty.** The learned correction
+> lifts median river_h NSE **0.565 → 0.997 on the small domain**, but **0.0525 → 0.857 on the full
+> domain**, where the bare backbone is near-useless for depth (45 % of nodes NSE < 0, mean −1.52,
+> min −607) because it massively over-stores the floored flashy headwaters — exactly the tail E23's
+> residual corrects. **Synthesis:** the physics backbone gives free stability + a solid base q
+> signal; the GNN residual exists to fix depth (everywhere) and q-peaks (at scale), and its value
+> scales sharply with domain difficulty. (Not a candidate base — a mechanistic ablation.)
+
+> **★★ E23 (2026-11-02) — the `mb_K_min_dt` floor fix SCALES to the full 8235-node domain; the
+> headwater `river_h` problem is CLOSED — `sava_v081_e23_fulldomain_kmin01`.** Single-seed,
+> single-variable A/B vs E21: `mb_K_min_dt 0.05 → 0.01`, everything else frozen (bound held at 8.0
+> as the control, E21 as-run autotuned LR reused verbatim). The small-domain E22 win reproduces at
+> full scale, decisively.
+>
+> | metric | E21 (floor 0.05) | **E23 (floor 0.01)** |
+> |------|------|------|
+> | spatial-median river_h NSE | 0.577 | **0.857** |
+> | per-node river_h NSE — p10 | −19.3 | **+0.475** |
+> | per-node river_h NSE — mean | −28.65 | **+0.465** |
+> | per-node river_h NSE — p90 | 0.958 | 0.978 |
+> | frac of nodes with NSE < 0 | 37.9 % | **4.5 %** |
+> | **frac of nodes at the K-floor** | **66.9 %** | **8.3 %** |
+> | `frac_cap_neg` (neg-cap saturation) | 0.106 | **0.015** |
+> | `frac_cap_pos` (over-drain guard) | 0.0 | **0.0** |
+> | fixed-30d RMSE | 87.8 | **70.4** |
+> | q pooled KGE | 0.943 | **0.952** |
+> | q peak_ratio | 0.871 | **1.008** |
+> | volume_pbias | −4.35 % | −3.13 % |
+> | `backbone_rho_max` | 0.8455 | 0.8455 |
+>
+> **The mechanism confirmed at scale.** Lowering the floor drops the fraction of nodes clamped *up*
+> from 66.9 % → 8.3 % (backbone median contraction 0.0476 → 0.0329), which is exactly the
+> over-storage source the model-free estimator identified. The heavy negative per-node tail that
+> dominated E21 **lifts out** (p10 −19.3 → +0.475; mean −28.65 → +0.465; nodes < 0 fall 37.9 % →
+> 4.5 %), `frac_cap_neg` collapses 7× (0.106 → 0.015), and every standing metric *improves* in the
+> same move: fixed-horizon RMSE −20 %, q KGE up, q peak timing essentially perfect (peak_ratio
+> 0.871 → 1.008). **The over-drain failure mode never materialised** — `frac_cap_pos` stays 0 and
+> `volume_pbias` actually improves (−4.35 % → −3.13 %), confirming the estimator's prediction that
+> lowering `K` is a pure gain. `backbone_rho_max` is untouched (0.8455), so stability is structurally
+> unchanged (set by the large-K nodes the floor does not reach). A residual tail remains (min node
+> NSE −63.8, 4.5 % of nodes < 0) — an order of magnitude smaller than E21's, a candidate for the
+> optional bound-reduction / per-node-cluster follow-ups, not a blocker.
+>
+> **Full-domain base adopted: `mb_K_min_dt = 0.01`, `mb_residual_bound = 8.0`** (bound-reduction to
+> ~6.0 is the next optional cleanup — the negative cap is now used on only 1.5 % of steps).
+
+> **★ E24 (2026-11-01) — curriculum-depth sweep at a FIXED 150-epoch budget confirms the
+> schedule was ~2× over-long and the deep rollout phases are nearly free to drop —
+> `sava_small_v081_e24_curriculum_sweep`.** 5-cell single-seed box over the *maximum rollout
+> horizon* `{10, 6, 4, 2, 1}`, every cell's `durations` summing to 150 (equal compute, varying
+> only curriculum shape), frozen E22 base (`mb_K_min_dt = 0.01`, bound 6.0), LR reused verbatim.
+> Baseline = the on-disk E22/hps03 ladder (`[1,2,4,6,8,10]`, 50×6 = **300** ep, river_h NSE 0.99736).
+>
+> | cell | max horizon | steps / durations | river_h NSE | h peak_err | q KGE | fixed-30d RMSE | frac_cap_neg | train s |
+> |------|------|------|------|------|------|------|------|------|
+> | hps01 | **10** | `[1,2,4,6,8,10]` / `[25×6]` | 0.99736 | 0.0524 | 0.99889 | **0.2162** | 0.000263 | 4334 |
+> | hps02 | 6 | `[1,2,4,6]` / `[38,38,37,37]` | 0.99740 | 0.0558 | 0.99889 | 0.2266 | 0.000242 | 3685 |
+> | hps03 | 4 | `[1,2,4]` / `[50,50,50]` | 0.99735 | 0.0551 | 0.99889 | 0.2270 | 0.000238 | 3636 |
+> | hps04 | 2 | `[1,2]` / `[75,75]` | 0.99677 | 0.0641 | 0.99882 | 0.2275 | 0.000233 | 3350 |
+> | hps05 | **1** | `[1]` / `[150]` | **0.98677** | 0.0846 | 0.99894 | 0.2275 | 0.000659 | 2857 |
+>
+> **Two clean conclusions.** (1) **Halving the budget is free.** The 150-epoch short ladder (hps01)
+> *exactly* reproduces the 300-epoch E22/hps03 river_h NSE (0.99736) and *improves* the 30-day
+> fixed-horizon RMSE — so the old 300-ep schedule was ~2× over-long, confirming the standing
+> "schedule is over-long" audit. (2) **Depth barely matters down to max-4.** river_h NSE is flat at
+> 0.9974 from horizon 10 → 4 (and q KGE / stability / peak metrics are flat across *all* cells:
+> `backbone_rho_max` = 0.5585 and `peak_ratio_frac_gt2` = 0 everywhere). Skill only breaks at
+> **max-1** (no curriculum): river_h NSE drops to 0.9868, peak_err rises 0.052 → 0.085, and
+> `frac_cap_neg` jumps ~2.5×. Notably **even pure 1-step training never destabilises the 30-day
+> rollout** — the `muskingum_continuity` backbone supplies the rollout stability that the curriculum
+> is usually credited with; the curriculum's real (small) contribution is sharpening the deep-horizon
+> fixed-RMSE, where the full `[1,2,4,6,8,10]` ladder keeps a consistent ~5 % edge (0.216 vs 0.227).
+>
+> **Decision.** Adopt the **150-epoch short ladder (hps01)** as the new small-domain schedule — half
+> the compute of E22 at identical skill and the best 30-day RMSE. If compute is tight, max-4 (hps03)
+> is the shallowest schedule still within noise on river_h NSE (saves a further ~15 %), trading ~5 %
+> fixed-horizon RMSE. `max-1` is the confirmed floor — usable but the clear accuracy break-point.
+> (Promote the adopted schedule to the full domain only after re-checking deep-horizon stability on
+> the 8235-node graph, where the rollout margin may differ.)
+
+> **★ E22 (2026-11-01) — reservoir-floor DOWNWARD sweep: lowering `mb_K_min_dt` FIXES the
+> headwater over-prediction at its source — `sava_small_v081_e22_kmin_sweep`.** 3-cell single-seed
+> box, `mb_K_min_dt ∈ {0.05, 0.02, 0.01}` at the fixed E20 base (bound 6.0, LR reused verbatim).
+> **A decisive, clean win — and the over-drain risk never appeared.**
+>
+> | `mb_K_min_dt` | river_h NSE | frac_cap_neg | frac_cap_pos | vol_pbias | fixed_val_rmse | pooled q KGE | rho_max |
+> |------|------|------|------|------|------|------|------|
+> | 0.05 (control) | 0.9933 | 0.0449 | 0.0 | 0.86 % | 0.2505 | 0.99874 | 0.5585 |
+> | 0.02 | 0.99722 | 0.0040 | 0.0 | 0.01 % | 0.2204 | 0.99892 | 0.5585 |
+> | **0.01** | **0.99736** | **0.00028** | 0.0 | 0.03 % | **0.2140** | 0.99893 | 0.5585 |
+>
+> The `0.05` cell reproduces E20 bound-6 (NSE 0.9933) as the in-sweep control. Lowering the floor
+> **collapses the negative-cap saturation** (`frac_cap_neg` 0.045 → 0.0003, exactly as the
+> model-free estimator predicted), while every guardrail stays clean: `frac_cap_pos` is **0.0
+> throughout (the over-drain failure mode never materialised)**, `volume_pbias` stays tiny (even
+> *improves*), `fixed_val_rmse` falls monotonically, q KGE rises, and `backbone_rho_max` is
+> untouched at 0.5585 (stability is structurally safe for lowering `K`, as predicted).
+>
+> **The five pathological nodes are completely repaired** (per-node river_h NSE, read directly from
+> the validation NetCDF; `0.05 → 0.02 → 0.01`):
+>
+> | node | 0.05 | 0.02 | **0.01** | mean-bias % (0.05 → 0.01) | peak-bias m (0.05 → 0.01) |
+> |------|------|------|------|------|------|
+> | 21 | −61.6 | −1.12 | **0.946** | +154 → +0.1 | +14.4 → +0.66 |
+> | 213 | −0.65 | 0.996 | **0.997** | +15 → −0.1 | +1.39 → +0.08 |
+> | 222 | −4.40 | 0.993 | **0.994** | +38 → −0.2 | +2.17 → +0.01 |
+> | 250 | −11.5 | 0.921 | **0.994** | +65 → −0.0 | +3.28 → +0.27 |
+> | 289 | −0.17 | 0.997 | **0.999** | +13 → +0.0 | +1.16 → +0.04 |
+>
+> **ADOPT `mb_K_min_dt = 0.01`** (new working base, with bound 6.0). Node 21 is still broken at
+> 0.02 (NSE −1.12 — its raw `K/dt` = 0.0097 is still clamped) but fully recovers at 0.01; the
+> domain aggregate is tied and all guardrails are clean. The held-out `0.005` cell is **not worth
+> running** (the estimator shows it inert — node 21's neg-demand p99 even ticks *up* 4.45 → 4.78).
+> No node develops a negative (under-prediction) bias, so the floor fix is a pure gain here.
+>
+> **IMPLICATION for TODO §3k (asymmetric residual):** on the small domain the floor fix
+> **SUBSTITUTES** for the asymmetric redesign — it drives `frac_cap_neg → 0` while `frac_cap_pos`
+> was already 0, so there is no longer a one-sided tail to chase. **→ NEXT: promote
+> `mb_K_min_dt = 0.01` to the full domain** (E21 showed 66.9 % of full-domain nodes floored and 686
+> with the negative cap saturated — the real test of whether this scales). §3k is deprioritised
+> pending that full-domain floor test.
+>
+> **★ E21 (2026-11-01) — full-domain promotion of the wider cap (`mb_residual_bound = 8.0`),
+> single seed — `sava_v081_e21_fulldomain_bound8`.** Promotes the E20 knee (re-scaled to 8.0 for
+> the ~1.8× heavier full-domain backbone demand, per the model-free estimator) from the 323-node
+> small Sava to the full 8235-node `sava_v081`. **A large, unambiguous win over the E18 full-domain
+> base (bound 0.5) on every axis — but the full domain is NOT fully resolved by bound 8.**
+>
+> | metric | E18 (bound 0.5) | **E21 (bound 8.0)** |
+> |--------|-----------------|---------------------|
+> | river_h NSE (spatial median) | −1.99 | **0.577** |
+> | river_h relbias | 0.388 | **0.019** |
+> | river_h overpred_freq | 0.596 | 0.390 |
+> | river_q NSE (median) | 0.966 | 0.977 |
+> | river_q pooled KGE | 0.923 | 0.943 |
+> | river_q peak_ratio | 0.628 | **0.871** |
+> | fixed-horizon frac_gt2 (past-horizon peak blow-up) | 0.156 | **0.0** |
+> | volume_pbias | +3.84 % | −4.35 % |
+> | backbone_rho_max | 0.8455 | 0.8455 |
+> | best_epoch | 213 | 95 |
+>
+> The wider cap lifts river_h from catastrophic (NSE −1.99) to usable (0.577), halves the headwater
+> peak error, essentially eliminates the h relbias, and — importantly for stability — **kills the
+> past-horizon peak blow-up (`frac_gt2` 0.156 → 0), while q improves and convergence more than
+> halves (213 → 95 epochs).** Stability clean (`rho_max` 0.8455 < 1, `frac_gt2` 0).
+>
+> **BUT the headwater gain did NOT fully scale — and the diagnostics say exactly why.** river_h
+> median NSE 0.577 ≪ the small-domain 0.9934, and the per-node NSE distribution is bimodal: **p90 =
+> 0.958 (most of the domain is excellent) but p10 = −19.3, mean = −28.65 — a heavy negative tail of
+> catastrophic nodes.** That tail is the clipped-deep-negative-demand cohort the full-domain
+> estimator predicted (full demand p99 ≈ −21, max −581; bound 8 only covers ~p95). Confirmed:
+> `frac_cap_neg` mean 0.106, p90 0.294, **686 nodes with the negative cap saturated > 50 % of
+> steps**; `frac_cap_pos` is **0.0 on all 8235 nodes** (the positive residual is NEVER used — a
+> symmetric bound wastes half its range); **5507/8235 (66.9 %) nodes sit at the `K` floor**, and
+> `frac_cap_neg` is 0.156 at-floor vs 0.006 off-floor (**26× — the saturation is entirely in the
+> floored nodes**). This is an airtight, full-domain confirmation of the over-storage mechanism:
+> the bad tail = `K`-floored channels that over-store, whose deep negative correction the cap clips.
+>
+> **→ ADOPT bound 8.0 as the full-domain base** (it decisively beats 0.5) **but it is not the
+> endpoint.** Both queued tracks are now strongly validated on the full domain: **E22** (lower
+> `mb_K_min_dt` — the source fix, targets exactly the 67 % floored nodes) and **TODO §3k asymmetric
+> residual** (tiny +, large −; nearly free here since the + side is provably unused). Run **E22
+> first** — if the floor fix recovers the tail, the asymmetric redesign may be unneeded.
+>
 > **★ E20 (2026-10-29) — aggressive residual-bound push: the knee is `mb_residual_bound = 6.0`**
 > (4-cell single-seed box, `sava_small_v081_e20_residual_bound_push`). 1-D `mb_residual_bound ∈
 > {2.5, 4.0, 6.0, 8.0}` on the frozen E17/E19 base (K=0.05, σ_h=2.5). **river_h NSE finally

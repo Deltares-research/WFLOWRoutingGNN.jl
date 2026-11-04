@@ -43,12 +43,11 @@ import Pkg
 Pkg.activate(joinpath(@__DIR__, ".."); io = devnull)
 
 using WflowRoutingGNN
-using WflowRoutingGNN: parse_run_config, build_wflow_graph, build_gnn_model,
-                      load_schema, rollout, rollout_ensemble
+const W = WflowRoutingGNN
+using WflowRoutingGNN: load_prep, load_model, load_model_settings,
+                      load_train_settings, rollout, rollout_ensemble
 using Flux
 using CUDA
-using JLD2
-using NCDatasets
 using Statistics
 using Printf
 using Dates
@@ -74,71 +73,38 @@ end
 
 const EXP_DIR, OPTS = parse_args(ARGS)
 
-# ── Load config + trained model ───────────────────────────────────────────────
-config_path = joinpath(EXP_DIR, "config.toml")
-isfile(config_path) || error("config.toml not found in $EXP_DIR")
-# Weights live in `<run>/model/model.jld2` (current layout); fall back to the
-# legacy flat `<run>/model.jld2` for older runs.
-model_path = joinpath(EXP_DIR, "model", "model.jld2")
-isfile(model_path) || (model_path = joinpath(EXP_DIR, "model.jld2"))
-isfile(model_path)  || error("model.jld2 not found in $EXP_DIR (looked in model/ and root; is this a trained run?)")
+# ── Load run bundle + trained model (staged pipeline layout) ──────────────────
+dirs  = W._run_dirs(EXP_DIR)
+isdir(dirs.model) || error("no model/ dir in $EXP_DIR (is this a trained run?)")
+@info "Loading run bundle from $EXP_DIR"
+ms   = load_model_settings(joinpath(dirs.model, "model_settings.toml"))
+ts   = load_train_settings(joinpath(dirs.model, "train_settings.toml"))
+prep = load_prep(EXP_DIR)
+model = load_model(prep, ms, dirs.model; batch_size = 1)
+@info "Restored trained weights from $(joinpath(dirs.model, "model.jld2"))"
 
-@info "Loading experiment config from $config_path"
-ds, ms, ts = parse_run_config(config_path)
+# Flatten the overlapping windows of a split into a consecutive single-graph
+# series (same flattening as `evaluate_trajectory`). Use the validation split
+# when present (inference-realistic), else the training split.
+_flatten(split) = vcat(split[1], [w[end] for w in split[2:end]])
+graphs     = !isempty(prep.dataset.val) ? _flatten(prep.dataset.val) :
+                                          _flatten(prep.dataset.train)
+static_arr = prep.static_arr
 
-staticmaps_file = get(OPTS, "staticmaps", joinpath(ds.wflow_model_path, "staticmaps.nc"))
-output_file     = get(OPTS, "output",     joinpath(ds.wflow_model_path, ds.output_run_dir, "output.nc"))
-isfile(staticmaps_file) || error("staticmaps not found: $staticmaps_file")
-isfile(output_file)     || error("output.nc not found: $output_file")
-
-schema = load_schema(ds.wflow_schema)
-
-@info "Building graph time series (domain=$(ms.domain), schema=$(ds.wflow_schema)) …"
-graphs, norm_stats, _grid, postscale, static_arr =
-    build_wflow_graph(staticmaps_file, output_file, ms.domain; schema,
-                        include_log_upstream_area = ms.include_log_upstream_area)
-
-# Build the model with the same settings used in training, then restore weights.
-# batch_size=1 here; the ensemble path re-precomputes the block-diagonal for B.
-model = build_gnn_model(ms, graphs, norm_stats, postscale, output_file, 1;
-                        h_loss_scale = ts.h_loss_scale)
-model_state = JLD2.load(model_path, "model_state")
-Flux.loadmodel!(model, model_state)
-@info "Restored trained weights from $model_path"
-
-# ── Select the prediction window [start, end] ─────────────────────────────────
-raw_times = NCDataset(output_file, "r") do d
-    d["time"][:]
-end
-times = try
-    DateTime.(raw_times)
-catch
-    raw_times
-end
-L = length(times)
-L == length(graphs) || @warn "time count ($L) != graph count ($(length(graphs)))"
-
-start_dt = haskey(OPTS, "start") ? DateTime(OPTS["start"]) : times[1]
-end_dt   = haskey(OPTS, "end")   ? DateTime(OPTS["end"])   : times[end]
-
-t_start_idx = findfirst(t -> t >= start_dt, times)
-t_end_idx   = findlast( t -> t <= end_dt,   times)
-isnothing(t_start_idx) && error("no timestep >= $start_dt in $output_file")
-isnothing(t_end_idx)   && error("no timestep <= $end_dt in $output_file")
-t_end_idx > t_start_idx || error("empty window: start ($start_dt) must precede end ($end_dt)")
-
-# Number of forward steps: predict states at t_start+1 … t_end.
-T_window = t_end_idx - t_start_idx
+# ── Select the prediction window ──────────────────────────────────────────────
+# Predict states at steps 2 … length(graphs); optional --timesteps cap.
+T_window = length(graphs) - 1
 T = haskey(OPTS, "timesteps") ? min(parse(Int, OPTS["timesteps"]), T_window) : T_window
+T >= 1 || error("need at least 2 graphs in the split to roll out")
 
-g0        = graphs[t_start_idx]
+g0        = graphs[1]
 N         = g0.num_nodes
 n_forcing = size(g0.ndata.forcing, 1)
 
-# Forcing for the window: forcing[:, :, k] drives the step producing state t_start+k.
+# Forcing for the window: forcing[:, :, k] drives the step producing state 1+k.
 forcing = Array{Float32}(undef, n_forcing, N, T)
 for k in 1:T
-    forcing[:, :, k] = graphs[t_start_idx + k - 1].ndata.forcing
+    forcing[:, :, k] = graphs[k].ndata.forcing
 end
 
 B = haskey(OPTS, "members") ? parse(Int, OPTS["members"]) : ts.batch_size
@@ -162,8 +128,8 @@ for d in requested
 end
 isempty(devices) && error("no runnable devices")
 
-@info @sprintf("Window: %s … %s  (%d steps)  |  graph: %d nodes  |  ensemble B=%d",
-               string(times[t_start_idx]), string(times[t_start_idx + T]), T, N, B)
+@info @sprintf("Rollout window: %d steps  |  graph: %d nodes  |  ensemble B=%d",
+               T, N, B)
 
 # ── Run the four benchmarks ───────────────────────────────────────────────────
 # Stats of a per-member per-step time vector (seconds → reported in ms).

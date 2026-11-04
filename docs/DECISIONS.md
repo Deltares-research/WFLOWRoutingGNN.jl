@@ -6,6 +6,49 @@ note that holds the full reasoning. Newest at the top.
 ---
 
 
+# DESIGN NOTE 30-10-2026
+
+## Residual-on-a-physics-baseline is necessary but not sufficient — it does not rescue theta
+
+**Status: DESIGN NOTE (no code change).** Prompted by the question "the hybrid makes a
+physics first guess then applies a learned correction — could that same pattern also work
+with the old `ThetaKinematicWave`?" Recorded here so the "physics first guess + learned
+correction" framing is not mistaken for the hybrid's actual stability mechanism.
+
+- **Theta is *already* residual-on-a-baseline.** Its update is
+  `q_new = floor(q_old + Δ)` then `h` derived deterministically from the mass balance
+  ([src/massbalance.jl](../src/massbalance.jl), `apply_formulation(::ThetaKinematicWave, …)`).
+  So theta's "first guess" is the **persistence baseline** `q_old` and `Δ` is the learned
+  correction. The hybrid differs by (a) a **physics-routed** baseline (`h_bb` from the
+  implicit-Euler reservoir cascade) and (b) a **bounded** correction
+  (`residual_bound·tanh(Δ)`). The *pattern* is common to both; it is therefore not what
+  distinguishes them.
+- **The baseline quality was never the hybrid's secret.** The hybrid is stable because of
+  three things, none of which is "the first guess is good": (1) the baseline is a
+  **contraction** (backbone spectrum `1/(1+dt/K) < 1`, horizon-independent); (2) it carries
+  the **stable state variable** — storage `h`, whose linear-reservoir dynamics are
+  self-damping; (3) the correction is **bounded** (BIBO: bounded input to a contraction ⇒
+  bounded state). Theta's `amp ≈ 12` blow-up is a *feedback* defect — it carries the fragile
+  `q` with normalisation stiffness `κ(Aᵀ−I) = −21.95` in the loop and an **unbounded** `Δ`,
+  giving `ρ(J) > 1`. Baseline quality does not enter that Jacobian.
+- **A routed-`q` first guess would *import* the stiffness, not remove it.** Routing discharge
+  is exactly the stiff `κ(Aᵀ−I)` operator the hybrid escaped by routing *storage* instead.
+  Making a `q`-carrying scheme stable requires (a) a contracting baseline, (b) a bounded
+  correction, **and** (c) not feeding back `q` — and (a)+(c) for a discharge scheme *is*
+  "route storage, read out `q`", i.e. you have rebuilt the hybrid. The design converges on
+  the hybrid because the **choice of stable carried variable is forced**, not optional.
+- **Decision / takeaway.** Do **not** pursue "upgrade theta's baseline to routed physics" as
+  a stability fix — it keeps `ρ(J) > 1`. Residual-on-a-physics-baseline is *necessary but not
+  sufficient*; the hybrid works because the baseline is **a contraction in the stable state
+  variable**, not because it is a physics first guess. A **bounded-correction theta**
+  (`q_new = q_baseline + bound·tanh(Δ)`, `q` still the state) remains valid only as an
+  *ablation* to confirm this empirically — expect it to be modestly less explosive but still
+  `ρ(J) > 1` and strictly inferior to the hybrid, since bounding `Δ` limits one-step growth
+  but cannot move the fed-back Jacobian's spectrum below 1. Full reasoning: the B/C-hybrid
+  thread in [TODO.md](TODO.md) and
+  [notes/mass_balance_formulations.md](notes/mass_balance_formulations.md) §4.2 / §6.
+
+
 # IMPLEMENTED 23-10-2026
 
 ## Diagnostic-metric convention for A/B across mass-balance formulations

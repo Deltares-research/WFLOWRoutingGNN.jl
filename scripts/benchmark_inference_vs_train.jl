@@ -42,11 +42,11 @@ import Pkg
 Pkg.activate(joinpath(@__DIR__, ".."); io = devnull)
 
 using WflowRoutingGNN
-using WflowRoutingGNN: parse_run_config, build_wflow_graph, build_gnn_model,
-                      load_schema, loss_function, TrainingStrategy
+const W = WflowRoutingGNN
+using WflowRoutingGNN: load_prep, load_model, load_model_settings,
+                      load_train_settings, loss_function, TrainingStrategy
 using Flux
 using CUDA
-using JLD2
 using Statistics
 using Printf
 using Dates
@@ -54,9 +54,8 @@ import TOML
 
 # ── CLI parsing ───────────────────────────────────────────────────────────────
 function parse_args(args)
-    isempty(args) && error("usage: benchmark_inference_vs_train.jl <experiment_dir> " *
-                           "[--staticmaps ..] [--output ..] [--reps N] [--warmup N] " *
-                           "[--index K] [--devices cpu,gpu] [--perf_out PATH]")
+    isempty(args) && error("usage: benchmark_inference_vs_train.jl <run_dir> " *
+                           "[--reps N] [--warmup N] [--index K] [--devices cpu,gpu] [--perf_out PATH]")
     exp_dir = args[1]
     opts = Dict{String,String}()
     i = 2
@@ -73,33 +72,22 @@ end
 
 const EXP_DIR, OPTS = parse_args(ARGS)
 
-# ── Load config + trained model ───────────────────────────────────────────────
-config_path = joinpath(EXP_DIR, "config.toml")
-isfile(config_path) || error("config.toml not found in $EXP_DIR")
-# Weights live in `<run>/model/model.jld2` (current layout); fall back to the
-# legacy flat `<run>/model.jld2` for older runs.
-model_path = joinpath(EXP_DIR, "model", "model.jld2")
-isfile(model_path) || (model_path = joinpath(EXP_DIR, "model.jld2"))
-isfile(model_path)  || error("model.jld2 not found in $EXP_DIR (looked in model/ and root; is this a trained run?)")
+# ── Load run bundle + trained model (staged pipeline layout) ──────────────────
+dirs  = W._run_dirs(EXP_DIR)
+isdir(dirs.model) || error("no model/ dir in $EXP_DIR (is this a trained run?)")
+@info "Loading run bundle from $EXP_DIR"
+ms   = load_model_settings(joinpath(dirs.model, "model_settings.toml"))
+ts   = load_train_settings(joinpath(dirs.model, "train_settings.toml"))
+prep = load_prep(EXP_DIR)
+model = load_model(prep, ms, dirs.model; batch_size = 1)
+@info "Restored trained weights from $(joinpath(dirs.model, "model.jld2"))"
 
-@info "Loading experiment config from $config_path"
-ds, ms, ts = parse_run_config(config_path)
-
-staticmaps_file = get(OPTS, "staticmaps", joinpath(ds.wflow_model_path, "staticmaps.nc"))
-output_file     = get(OPTS, "output",     joinpath(ds.wflow_model_path, ds.output_run_dir, "output.nc"))
-isfile(staticmaps_file) || error("staticmaps not found: $staticmaps_file")
-isfile(output_file)     || error("output.nc not found: $output_file")
-
-schema = load_schema(ds.wflow_schema)
-
-@info "Building graph time series (domain=$(ms.domain), schema=$(ds.wflow_schema)) …"
-graphs, norm_stats, _grid, postscale, static_arr =
-    build_wflow_graph(staticmaps_file, output_file, ms.domain; schema)
-
-model = build_gnn_model(ms, graphs, norm_stats, postscale, output_file, 1;
-                        h_loss_scale = ts.h_loss_scale)
-Flux.loadmodel!(model, JLD2.load(model_path, "model_state"))
-@info "Restored trained weights from $model_path"
+# Flatten the overlapping windows of a split into a consecutive single-graph
+# series (same flattening as `evaluate_trajectory`).
+_flatten(split) = vcat(split[1], [w[end] for w in split[2:end]])
+graphs    = !isempty(prep.dataset.val) ? _flatten(prep.dataset.val) :
+                                         _flatten(prep.dataset.train)
+static_arr = prep.static_arr
 
 # ── Benchmark inputs ──────────────────────────────────────────────────────────
 reps   = haskey(OPTS, "reps")   ? parse(Int, OPTS["reps"])   : 30

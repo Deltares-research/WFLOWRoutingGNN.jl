@@ -1050,13 +1050,109 @@ existing reproducibility are unchanged).
 
 # Computational performance
 
-Distilled from the 02-09-2026 benchmark log in
-[PERFORMANCE.md](PERFORMANCE.md) (STATUS AS OF 02-09-2026) and its persisted
-metrics
-([experiments/sava_small_v081_mb_prior_increment/metrics/performance.toml](../experiments/sava_small_v081_mb_prior_increment/metrics/performance.toml)).
+Distilled from the benchmark logs in
+[PERFORMANCE.md](PERFORMANCE.md). The actionable engineer checklist below
+reflects the **04-11-2026** re-assessment (post-restructure r1-r7,
+`muskingum_continuity` hybrid, model
+`sava_small_v081_e26_backbone_only_hps01_s01`, 323 nodes / 8 layers); the
+older §4-§7 notes beneath it retain the 02-09 θ-KW evidence for history.
 Each item should land behind a toggle / be A/B-tested with the existing
 `scripts/typecheck_forward.jl`, `scripts/diag_overhead.jl`,
 `scripts/benchmark_inference_vs_train.jl`, `scripts/benchmark_rollout.jl`.
+
+## Engineer implementation checklist (04-11-2026 re-assessment)
+
+Suggested order: Rec 1 → Rec 2 (biggest, lowest-risk wins) → Rec 3 → Rec 4.
+Recs 1-3 are independent and can be parallelised; Rec 4 just needs hardware
+access. Every perf claim must be backed by a persisted `performance.toml` diff,
+not source inspection.
+
+### Rec 1 — Parameterise the adjacency fields (highest priority, both devices)
+
+Goal: eliminate runtime dispatch in the hot path by making stored sparse
+matrices concrete type parameters.
+
+- [ ] `src/gnn.jl` `SparseConv` (~L296-304): change `A::AbstractMatrix{Float32}`
+      and `A_batched::Union{Nothing,AbstractMatrix{Float32}}` to type parameters,
+      e.g. `SparseConv{M<:AbstractMatrix{Float32}, Mb, W, V, F}` with `A::M`,
+      `A_batched::Mb` (`Mb<:Union{Nothing,AbstractMatrix{Float32}}`).
+- [ ] `src/massbalance.jl` `ThetaKinematicWave` (~L80): same treatment for
+      `A_routing` / `A_routing_batched`.
+- [ ] `src/massbalance.jl` `MuskingumContinuityHybrid` (~L697): same for `P`,
+      `R`, `P_batched`, `R_batched`.
+- [ ] Verify the `Flux.gpu`/`Flux.cpu` overloads and `@functor`/`@layer
+      trainable=(…)` still reconstruct correctly after device moves (the concrete
+      param must update `SparseMatrixCSC` → `CuSparseMatrixCSR`). Rebuild the
+      struct rather than mutate.
+- [ ] Confirm constructors still infer the parameter from the passed matrix (no
+      manual type args at call sites in `src/run.jl` / `src/pipeline.jl`).
+- [ ] **Acceptance:** `scripts/typecheck_forward.jl` `Body::ANY` → concrete for
+      **both** `SparseConv` forward and hybrid `apply_formulation`; red
+      `getproperty(l, :A)::ABSTRACTMATRIX` gone. Alloc drop vs baseline
+      (`SparseConv` 18 allocs / 331 KB / 316 µs; `apply_formulation` 71 allocs /
+      37.5 µs). Re-run rollout + inference_vs_train on an **idle** machine; CPU
+      improves, GPU no worse.
+- Touch: `src/gnn.jl`, `src/massbalance.jl`.
+
+### Rec 2 — Gate per-batch training diagnostics to once-per-epoch
+
+Goal: remove the 39.1 % CPU / 23.5 % GPU per-batch logging tax at zero accuracy
+cost.
+
+- [ ] `src/training.jl` batch loop (~L772): guard the three diagnostic forwards
+      (`one_step_loss`, `loss_components`, `mb_amplification`) behind a cadence
+      check instead of running every batch.
+- [ ] Add a `TrainSettings` toggle (e.g. `diag_every::Int` or
+      `per_batch_diagnostics::Bool`, default matching `peak_epoch_diagnostics`
+      cadence at ~L456). Plumb through `load_train_settings` and the run-dir
+      `train_settings.toml`.
+- [ ] Keep the once-per-epoch `peak_epoch_diagnostics` path unchanged; leave the
+      training loss/gradient path untouched (diagnostics are logging-only).
+- [ ] **Acceptance:** `scripts/diag_overhead.jl` per-batch diagnostic share drops
+      toward ~0 when gated off; train-step wall time improves ~1.3-1.6× at
+      horizon 1; loss curve bit-identical to baseline with diagnostics on (same
+      seed, few epochs).
+- Touch: `src/training.jl`, config plumbing in `src/run.jl`.
+
+### Rec 3 — Fuse the hybrid's elementwise broadcasts
+
+Goal: cut kernel-launch count in the GPU-latency-bound regime; worth ~2× vs
+θ-KW since the hybrid runs two physics SpMMs per step.
+
+- [ ] `src/massbalance.jl` `MuskingumContinuityHybrid` forward (~L913) /
+      `apply_formulation` (~L948): fuse the ~12 elementwise broadcasts (`S_curr`,
+      `I_next`, `h_bb`, `h_pre`, `h_phys`, readout de/renormalise) into fewer
+      fused kernels.
+- [ ] Keep numerics bit-identical for the backbone-only path
+      (`mb_residual_bound=0`) used by the e26 model; preserve the K-clamp
+      (`MCH_K_MIN_DT`/`MCH_K_MAX_DT`) semantics.
+- [ ] **Acceptance:** `CUDA.@profile` shows reduced launch count/time for the
+      formulation step; `scripts/benchmark_rollout.jl` GPU per-member step
+      improves or holds; output arrays match pre-fusion within fp tolerance.
+- Touch: `src/massbalance.jl` (`MuskingumContinuityHybrid` forward).
+
+### Rec 4 — Re-baseline on the full domain (`sava_v081`, 8235 nodes)
+
+Goal: real surrogate-vs-Wflow number + test the `R`-readout scaling hypothesis
+(cannot run locally — 4 GB VRAM).
+
+- [ ] Run `scripts/benchmark_rollout.jl` + `benchmark_inference_vs_train.jl` on a
+      **≥16 GB GPU** against a trained `sava_v081` run.
+- [ ] Persist to that run's `experiments/<run>/metrics/performance.toml`.
+- [ ] Record `nnz(P)` and `nnz(R)` at full scale to confirm/deny that `R`
+      (accumulation operator) grows denser than `A`.
+- [ ] **Acceptance:** `performance.toml` written for the full-domain run;
+      PERFORMANCE.md SUMMARY updated with the 8235-node inference/rollout figures.
+- Touch: `scripts/*`, `docs/PERFORMANCE.md` (no source change).
+
+### Cross-cutting guardrails
+
+- [ ] Run `scripts/typecheck_forward.jl` **before and after** each change — type
+      stability must only improve.
+- [ ] Re-run all four A/B scripts on an **idle** machine (no `scp`, no second
+      Julia REPL, optionally pin `JULIA_NUM_THREADS`/`BLAS.set_num_threads`) so
+      CPU absolutes are trustworthy — the last run's CPU forward std was 30 ms on
+      an 18 ms median.
 
 ## 4. Fix type instability in the hot forward path (highest-confidence win)
 

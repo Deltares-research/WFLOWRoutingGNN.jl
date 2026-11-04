@@ -1,5 +1,5 @@
 """
-diag_overhead.jl  (temporary performance-diagnostic script)
+diag_overhead.jl  (performance-diagnostic script)
 
 Quantify the per-batch cost of the training-loop *diagnostics* that run on every
 batch in `train_model!` in addition to the real optimiser step:
@@ -12,66 +12,62 @@ metrics). This times the real train step vs. those diagnostics on the SAME
 model/batch/device, with warm-up and `CUDA.synchronize()` around GPU calls, and
 reports the fraction of each batch spent on logging-only work.
 
+Updated for the restructured staged pipeline: loads a RUN directory via
+`load_prep` / `load_model` (per-run `model/*.toml`), not a single config.toml.
+
 Usage:
-    julia --project=. scripts/diag_overhead.jl <experiment_dir> [--devices cpu,gpu]
+    julia --project=. scripts/diag_overhead.jl <run_dir> [--devices cpu,gpu]
 """
 
 import Pkg
 Pkg.activate(joinpath(@__DIR__, ".."); io = devnull)
 
 using WflowRoutingGNN
-using WflowRoutingGNN: parse_run_config, build_wflow_graph, build_gnn_model,
-                      load_schema, loss_function, one_step_loss, loss_components,
+const W = WflowRoutingGNN
+using WflowRoutingGNN: load_prep, load_model, load_model_settings,
+                      load_data_settings, load_train_settings,
+                      loss_function, one_step_loss, loss_components,
                       mb_amplification, TrainingStrategy
 using Flux
 using CUDA
-using JLD2
+using GraphNeuralNetworks: GNNGraphs
+using MLUtils: DataLoader
 using Statistics
 using Printf
 using Dates
 import TOML
 
 function parse_args(args)
-    isempty(args) && error("usage: diag_overhead.jl <experiment_dir> [--devices cpu,gpu]")
-    exp_dir = args[1]
+    isempty(args) && error("usage: diag_overhead.jl <run_dir> [--devices cpu,gpu]")
+    run_dir = args[1]
     opts = Dict{String,String}()
     i = 2
     while i <= length(args)
         a = args[i]; startswith(a, "--") || error("unexpected arg: $a")
         opts[a[3:end]] = args[i+1]; i += 2
     end
-    return exp_dir, opts
+    return run_dir, opts
 end
 
-EXP_DIR, OPTS = parse_args(ARGS)
+RUN_DIR, OPTS = parse_args(ARGS)
 
-config_path = joinpath(EXP_DIR, "config.toml")
-model_path  = joinpath(EXP_DIR, "model", "model.jld2")
-isfile(model_path) || (model_path = joinpath(EXP_DIR, "model.jld2"))
-
-ds, ms, ts = parse_run_config(config_path)
-staticmaps_file = joinpath(ds.wflow_model_path, "staticmaps.nc")
-output_file     = joinpath(ds.wflow_model_path, ds.output_run_dir, "output.nc")
-schema = load_schema(ds.wflow_schema)
-
-graphs, norm_stats, _grid, postscale, static_arr =
-    build_wflow_graph(staticmaps_file, output_file, ms.domain; schema)
+dirs  = W._run_dirs(RUN_DIR)
+ms    = load_model_settings(joinpath(dirs.model, "model_settings.toml"))
+ts    = load_train_settings(joinpath(dirs.model, "train_settings.toml"))
+prep  = load_prep(RUN_DIR)
 
 strategy = ts.strategy
 nsteps   = strategy.current_steps
 hw       = strategy.h_loss_weight
 
-model = build_gnn_model(ms, graphs, norm_stats, postscale, output_file, ts.batch_size;
-                        strategy = strategy, h_loss_scale = ts.h_loss_scale)
-Flux.loadmodel!(model, JLD2.load(model_path, "model_state"))
+B = min(ts.batch_size, length(prep.dataset.train))
+model = load_model(prep, ms, dirs.model; batch_size = B)
 
-# One representative collated batch: batch_size windows of nsteps+1 graphs.
-# Use consecutive graphs, batched the same way the training DataLoader collates.
-using GraphNeuralNetworks: GNNGraphs
-B = ts.batch_size
-windows = [[graphs[s + k] for k in 0:nsteps] for s in 1:B]
-# Collate: batch across windows → vector of nsteps+1 batched graphs.
-batch_cpu = [GNNGraphs.batch([windows[w][t] for w in 1:B]) for t in 1:(nsteps + 1)]
+# One representative collated batch, exactly as the training DataLoader collates:
+# batch_size trajectory windows (each a Vector of nsteps+1 graphs) → a vector of
+# nsteps+1 batched graphs.
+loader    = DataLoader(prep.dataset.train; batchsize = B, shuffle = false, collate = true)
+batch_cpu = first(loader)
 
 requested = haskey(OPTS, "devices") ? Symbol.(strip.(split(OPTS["devices"], ","))) :
             (CUDA.functional() ? [:cpu, :gpu] : [:cpu])
@@ -93,7 +89,7 @@ for dev in requested
     sync   = dev == :gpu ? (() -> CUDA.synchronize()) : (() -> nothing)
 
     model_d  = dev_fn(model)
-    static_d = dev_fn(Array{Float32}(static_arr))
+    static_d = dev_fn(Array{Float32}(prep.static_arr))
     batch_d  = dev_fn.(batch_cpu)
 
     rule = ts.grad_clip > 0 ?
@@ -120,12 +116,12 @@ for dev in requested
 end
 
 # Persist to metrics/performance.toml (do not clobber other benchmark tables).
-perf_out = joinpath(EXP_DIR, "metrics", "performance.toml")
+perf_out = joinpath(dirs.metrics, "performance.toml")
 root = isfile(perf_out) ? TOML.parsefile(perf_out) : Dict{String,Any}()
 _r(x) = round(Float64(x); sigdigits = 6)
 tbl = Dict{String,Any}("timestamp" => string(Dates.now()),
                        "batch_size" => B, "horizon_steps" => nsteps,
-                       "n_nodes_per_graph" => graphs[1].num_nodes)
+                       "n_nodes_per_graph" => prep.dataset.train[1][1].num_nodes)
 for r in results
     tbl["$(r.device)"] = Dict(
         "train_step_ms" => _r(r.t_train), "one_step_loss_ms" => _r(r.t_1step),
@@ -138,7 +134,7 @@ mkpath(dirname(perf_out))
 open(perf_out, "w") do io; TOML.print(io, root); end
 
 println("="^90)
-println("TRAINING PER-BATCH DIAGNOSTIC OVERHEAD  |  $(EXP_DIR)  |  B=$B  horizon=$nsteps")
+println("TRAINING PER-BATCH DIAGNOSTIC OVERHEAD  |  $(RUN_DIR)  |  B=$B  horizon=$nsteps")
 println("="^90)
 @printf("%-6s | %10s %11s %11s %10s | %10s %8s\n",
         "device", "train_ms", "1step_ms", "comp_ms", "amp_ms", "diag_ms", "frac")
