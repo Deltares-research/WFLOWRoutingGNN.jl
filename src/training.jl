@@ -95,6 +95,16 @@ Fields:
 - `checkpoint_full_eval` : when `true`, run the same full end-of-training
                      evaluation (trajectory rollout, plots, NetCDF, movie) for
                      each periodic checkpoint, written alongside its weights.
+- `per_batch_diagnostics` : controls the logging-only training diagnostics
+                     (`train_1step`, `train_q_1step`, `train_h_1step`, `train_amp`,
+                     `mb_gain`), which need extra forward passes. `false`
+                     (default) computes them once per epoch on the last training
+                     batch (after its update), the same cadence as
+                     [`peak_epoch_diagnostics`](@ref); `true` evaluates them after
+                     every batch update and averages over the epoch (the previous
+                     behaviour, ~25-40 % of a training step). Neither the loss,
+                     the gradients nor the validation pass are affected, so
+                     `train_rollout` and all `val_*` histories are identical.
 """
 struct TrainSettings
     epochs           :: Int
@@ -121,6 +131,7 @@ struct TrainSettings
     early_stopping_patience :: Int
     checkpoint_every :: Int
     checkpoint_full_eval :: Bool
+    per_batch_diagnostics :: Bool
 end
 
 """
@@ -153,7 +164,8 @@ function TrainSettings(;
         early_stopping   :: Bool = false,
         early_stopping_patience :: Int = 20,
         checkpoint_every :: Int = 0,
-        checkpoint_full_eval :: Bool = false)
+        checkpoint_full_eval :: Bool = false,
+        per_batch_diagnostics :: Bool = false)
 
     epochs     > 0 || throw(ArgumentError("epochs must be positive"))
     batch_size > 0 || throw(ArgumentError("batch_size must be positive"))
@@ -204,7 +216,7 @@ function TrainSettings(;
                   eval_horizon, eval_anchors, upstream_points,
                   subcatch_attribution, subcatch_rank,
                   early_stopping, early_stopping_patience,
-                  checkpoint_every, checkpoint_full_eval)
+                  checkpoint_every, checkpoint_full_eval, per_batch_diagnostics)
 end
 
 function Base.show(io::IO, s::TrainSettings)
@@ -233,6 +245,7 @@ function Base.show(io::IO, s::TrainSettings)
     println(io, "  early_stopping_patience : ", s.early_stopping_patience)
     println(io, "  checkpoint_every : ", s.checkpoint_every)
     println(io, "  checkpoint_full_eval : ", s.checkpoint_full_eval)
+    println(io, "  per_batch_diagnostics : ", s.per_batch_diagnostics)
     println(io, "  strategy      :")
     print(  io, "    ", s.strategy)
 end
@@ -265,6 +278,7 @@ function save_train_settings(path::String, s::TrainSettings)
         "early_stopping_patience" => s.early_stopping_patience,
         "checkpoint_every" => s.checkpoint_every,
         "checkpoint_full_eval" => s.checkpoint_full_eval,
+        "per_batch_diagnostics" => s.per_batch_diagnostics,
         "strategy"   => Dict(
             "steps"       => s.strategy.steps,
             "durations"   => s.strategy.durations,
@@ -332,6 +346,7 @@ function load_train_settings(path::String)
         early_stopping_patience = get(d, "early_stopping_patience", 20),
         checkpoint_every = get(d, "checkpoint_every", 0),
         checkpoint_full_eval = get(d, "checkpoint_full_eval", false),
+        per_batch_diagnostics = get(d, "per_batch_diagnostics", false),
         strategy      = strategy,
         device        = Symbol(get(d, "device", "cpu")),
         val_daterange = if haskey(d, "val_daterange")
@@ -564,6 +579,17 @@ end
 # Training loop
 # ---------------------------------------------------------------------------
 
+# Logging-only training diagnostics for one batch (extra forward passes; no
+# gradients, no influence on the optimisation). Mass-balance components are `NaN32`
+# placeholders when the model has none.
+function _train_batch_diagnostics(model, batch, static, strategy, has_components::Bool)
+    one_step = one_step_loss(model, batch, static, strategy.h_loss_weight)
+    has_components || return (; one_step, q = NaN32, h = NaN32, amp = NaN32, gain = NaN32)
+    q, h      = loss_components(model, batch, static)
+    amp, gain = mb_amplification(model, batch, static)
+    return (; one_step, q, h, amp, gain)
+end
+
 """
     train_model!(model, train_loader, val_loader, ts, static;
                  fixed_eval = nothing, checkpoint_callback = nothing)
@@ -584,6 +610,9 @@ median backbone contraction of the hybrid), the formulation-agnostic stability h
 effective `h_loss_weight`, plus `grad_norm`, the per-epoch
 applied learning rate (`lr`) and curriculum rollout length (`steps`).
 Non-mass-balance models fill the mass-balance columns with `NaN32`.
+The `train_*` diagnostics are evaluated once per epoch on the last training batch unless
+`ts.per_batch_diagnostics` is `true` (every batch, averaged); `train_rollout` and the
+`val_*` columns do not depend on it.
 
 When a `fixed_eval::FixedHorizonEval` is supplied (see
 [`build_fixed_horizon_eval`](@ref)) the returned NamedTuple additionally holds
@@ -785,14 +814,15 @@ function train_model!(model,
             Flux.update!(opt_state, model, grads[1])
             ep_grad_norm     += gn
             ep_train_rollout += train_loss
-            ep_train_1step   += one_step_loss(model, batch, static_d, strategy.h_loss_weight)
-            if has_components
-                qc, hc = loss_components(model, batch, static_d)
-                ep_train_q_1step += qc
-                ep_train_h_1step += hc
-                amp, gain = mb_amplification(model, batch, static_d)
-                ep_train_amp += amp
-                ep_mb_gain    = gain
+            if ts.per_batch_diagnostics
+                d = _train_batch_diagnostics(model, batch, static_d, strategy, has_components)
+                ep_train_1step   += d.one_step
+                if has_components
+                    ep_train_q_1step += d.q
+                    ep_train_h_1step += d.h
+                    ep_train_amp     += d.amp
+                    ep_mb_gain        = d.gain
+                end
             end
             last_train_batch  = batch
             n_batches        += 1
@@ -808,6 +838,19 @@ function train_model!(model,
         ep_train_h_1step /= denom
         ep_train_amp     /= denom
         ep_grad_norm     /= denom
+
+        # Once-per-epoch training diagnostics (default): evaluate on the last
+        # training batch, after its update, instead of after every batch.
+        if !ts.per_batch_diagnostics && !isnothing(last_train_batch)
+            d = _train_batch_diagnostics(model, last_train_batch, static_d, strategy, has_components)
+            ep_train_1step = d.one_step
+            if has_components
+                ep_train_q_1step = d.q
+                ep_train_h_1step = d.h
+                ep_train_amp     = d.amp
+                ep_mb_gain       = d.gain
+            end
+        end
 
         # Adaptive backoff: if this epoch looks unstable (non-finite grad, any
         # skipped batch, or a grad-norm spike well above the phase median),

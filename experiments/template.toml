@@ -232,6 +232,14 @@ checkpoint_every = 0
 #                        checkpoint, written alongside its weights.
 checkpoint_full_eval = false
 
+# per_batch_diagnostics : the logged training diagnostics (train_1step, train_q/h_1step,
+#                        train_amp, mb_gain) need extra forward passes. false (default)
+#                        evaluates them once per epoch on the last training batch;
+#                        true after every batch, averaged over the epoch (costs
+#                        roughly 25-40 % of a training step). Loss, gradients and the
+#                        validation metrics are unaffected either way.
+per_batch_diagnostics = false
+
 # Training curriculum: rollout length is increased from steps[1] to steps[end]
 # over successive phases.  Each phase lasts durations[i] epochs.
 # lengths of steps and durations must match.

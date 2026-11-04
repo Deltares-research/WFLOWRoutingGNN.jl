@@ -1103,19 +1103,23 @@ matrices concrete type parameters.
 Goal: remove the 39.1 % CPU / 23.5 % GPU per-batch logging tax at zero accuracy
 cost.
 
-- [ ] `src/training.jl` batch loop (~L772): guard the three diagnostic forwards
+- [x] `src/training.jl` batch loop (~L772): guard the three diagnostic forwards
       (`one_step_loss`, `loss_components`, `mb_amplification`) behind a cadence
       check instead of running every batch.
-- [ ] Add a `TrainSettings` toggle (e.g. `diag_every::Int` or
+- [x] Add a `TrainSettings` toggle (e.g. `diag_every::Int` or
       `per_batch_diagnostics::Bool`, default matching `peak_epoch_diagnostics`
       cadence at ~L456). Plumb through `load_train_settings` and the run-dir
       `train_settings.toml`.
-- [ ] Keep the once-per-epoch `peak_epoch_diagnostics` path unchanged; leave the
+- [x] Keep the once-per-epoch `peak_epoch_diagnostics` path unchanged; leave the
       training loss/gradient path untouched (diagnostics are logging-only).
-- [ ] **Acceptance:** `scripts/diag_overhead.jl` per-batch diagnostic share drops
-      toward ~0 when gated off; train-step wall time improves ~1.3-1.6× at
-      horizon 1; loss curve bit-identical to baseline with diagnostics on (same
-      seed, few epochs).
+- [x] **Acceptance** (met on CPU 2026-11-04, machine not idle; GPU not run): per-batch
+      diagnostics were 39.1 % of a batch (84.3 + 77.6 ms vs a 252 ms step, B=8, horizon 1); an
+      end-to-end 2-epoch x 24-batch training on the 323-node hybrid model took 22.7 s with
+      `per_batch_diagnostics = true` vs 14.3 s with `false` (1.59x, min of 4 interleaved runs),
+      with `train_rollout`/`val_rollout` identical and the final weights equal (test). The
+      `train_1step`/`train_q/h_1step`/`train_amp` columns now come from one batch per epoch (a
+      single sample, noisier than the batch average). `scripts/diag_overhead.jl` is unchanged: it
+      still times the diagnostics directly (the cost that is now paid once per epoch).
 - Touch: `src/training.jl`, config plumbing in `src/run.jl`.
 
 ### Rec 3 — Fuse the hybrid's elementwise broadcasts
@@ -1196,13 +1200,13 @@ Goal: real surrogate-vs-Wflow number + test the `R`-readout scaling hypothesis
   train step of **61.9 / 15.5 ms**, i.e. **50.2% (CPU) / 62.2% (GPU)** of every
   batch at horizon 1. Fraction shrinks at deeper BPTT horizons but dominates the
   many horizon-1 epochs.
-- [ ] In the `train_model!` batch loop, stop calling `one_step_loss`,
+- [x] In the `train_model!` batch loop, stop calling `one_step_loss`,
       `loss_components`, `mb_amplification` every batch; compute them **once per
       epoch on a single fixed batch** (mirror the pattern already documented for
       `peak_epoch_diagnostics`). Keep the per-epoch history fields populated.
-- [ ] Put it behind a `TrainSettings` toggle (e.g. `diagnostics::Bool = true`)
+- [x] Put it behind a `TrainSettings` toggle (e.g. `diagnostics::Bool = true`)
       so the per-batch behaviour can be restored for debugging and A/B'd.
-- [ ] Confirm ~1.3–2× shallow-horizon training speedup with
+- [x] Confirm ~1.3–2× shallow-horizon training speedup with
       `scripts/diag_overhead.jl` (and an end-to-end `@elapsed` on one epoch).
 - Touch: `src/training.jl` (batch loop + `TrainSettings`), config in
   `src/run.jl`.

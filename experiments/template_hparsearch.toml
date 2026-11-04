@@ -137,6 +137,7 @@ early_stopping = false
 early_stopping_patience = 20
 checkpoint_every = 0
 checkpoint_full_eval = false
+per_batch_diagnostics = false
 
 [train.strategy]
 steps       = [1, 2, 4]

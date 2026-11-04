@@ -2,6 +2,20 @@ This document serves as a concrete changelog of the code, summarizing briefly th
 
 ## 2026-11-04
 
+- **Training diagnostics gated to once per epoch (TODO computational performance, Rec 2).** New
+        `TrainSettings.per_batch_diagnostics` (`[train]` key, default `false`, saved in
+        `train_settings.toml`, missing key loads `false`; documented in both templates). The
+        logging-only forwards `one_step_loss`, `loss_components` and `mb_amplification` (via
+        `_train_batch_diagnostics`) now run once per epoch on the last training batch, after its
+        update, instead of after every batch; `true` restores the per-batch average. Loss,
+        gradients, optimiser steps and the validation pass are untouched: `train_rollout`, all
+        `val_*` histories and the final weights are identical with either setting (test). The
+        `train_1step` / `train_q_1step` / `train_h_1step` / `train_amp` / `mb_gain` histories are
+        now a single-batch sample per epoch. CPU, 323-node hybrid model, B=8, horizon 1: the
+        diagnostics were 39.1 % of a batch; a 2-epoch x 24-batch run took 22.7 s vs 14.3 s
+        (1.59x, machine not idle). GPU not run. Tests:
+        [test/test_training.jl](../test/test_training.jl).
+
 - **Concrete adjacency types in the hot forward path (TODO computational performance, Rec 1).**
         `SparseConv` (`A`, `A_batched`), `ThetaKinematicWave` (`A_routing`, `A_routing_batched`)
         and `MuskingumContinuityHybrid` (`P`, `R`, `P_batched`, `R_batched`) now carry the sparse

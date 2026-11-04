@@ -152,6 +152,7 @@ function settings_from_config(d::AbstractDict, toml_dir::AbstractString)
         early_stopping_patience = get(td, "early_stopping_patience", 20),
         checkpoint_every = get(td, "checkpoint_every", 0),
         checkpoint_full_eval = get(td, "checkpoint_full_eval", false),
+        per_batch_diagnostics = get(td, "per_batch_diagnostics", false),
         strategy         = strategy,
         device           = Symbol(get(td, "device", "cpu")),
         val_daterange    = if haskey(td, "val_daterange")

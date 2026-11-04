@@ -176,6 +176,7 @@ end
     @test s.early_stopping_patience == 20
     @test s.checkpoint_every        == 0
     @test s.checkpoint_full_eval    == false
+    @test s.per_batch_diagnostics   == false
 
     @testset "validation" begin
         @test_throws ArgumentError TrainSettings(; VALID_TS_KWARGS..., eval_horizon = -1)
@@ -191,7 +192,8 @@ end
                              upstream_points = 7,
                              subcatch_attribution = false, subcatch_rank = false,
                              early_stopping = true, early_stopping_patience = 7,
-                             checkpoint_every = 3, checkpoint_full_eval = true)
+                             checkpoint_every = 3, checkpoint_full_eval = true,
+                             per_batch_diagnostics = true)
         path = tempname() * ".toml"
         save_train_settings(path, sc)
         sc2 = load_train_settings(path)
@@ -205,8 +207,35 @@ end
         @test sc2.early_stopping_patience == 7
         @test sc2.checkpoint_every        == 3
         @test sc2.checkpoint_full_eval    == true
+        @test sc2.per_batch_diagnostics   == true
     end
 
+end
+
+@testset "train_model! per_batch_diagnostics gating" begin
+    # The diagnostics are logging-only: optimisation (weights, train/val rollout losses)
+    # must be identical whether they run every batch or once per epoch.
+    run_pbd(flag) = begin
+        ts = TrainSettings(; VALID_TS_KWARGS..., epochs = 3, lr_steps = 2,
+                           strategy = TrainingStrategy([2], [3]),
+                           per_batch_diagnostics = flag)
+        m = deepcopy(TR_MODEL)
+        l = train_model!(m, TR_TRAIN_LOADER, TR_VAL_LOADER, ts, TR_STATIC)
+        (m, l)
+    end
+    m_every, l_every = run_pbd(true)
+    m_epoch, l_epoch = run_pbd(false)
+
+    @test l_every.train_rollout == l_epoch.train_rollout
+    @test l_every.val_rollout   == l_epoch.val_rollout
+    @test l_every.val_1step     == l_epoch.val_1step
+    @test Flux.state(m_every) == Flux.state(m_epoch)
+
+    for l in (l_every, l_epoch)
+        @test length(l.train_1step) == 3
+        @test all(isfinite, l.train_1step)
+        @test all(>(0), l.train_1step)
+    end
 end
 
 @testset "train_model! rollout_grad modes" begin
