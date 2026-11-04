@@ -16,6 +16,45 @@ Model unless noted: `experiments/test_sava_v081`, 8235 nodes, hidden 64,
 
 ---
 
+# ADDENDUM 04-11-2026 — full-domain (E25) inference DOES fit on 4 GB
+
+**Correction to an earlier claim.** The 04-11 status below benchmarked a
+323-node proxy and stated the full `sava_v081` domain "does not fit the 4 GB
+laptop GPU." That is wrong for **inference**. The full-domain, 8-layer
+`muskingum_continuity` hybrid rolls out on the 4 GB GPU for both single and
+B=16 ensemble — inference retains no autograd graph, so model size, not training
+memory, is the only constraint, and it fits. What does *not* fit is **training**
+(fwd+bwd retains the per-layer × per-step BPTT graph, doubled by the hybrid's two
+SpMMs). The distinction is training-memory, not node count.
+
+**Model.** `experiments/sava_v081_e25_fulldomain_kmin002/…_hps01_s01` — **8235
+nodes**, hidden 64, **8** `SparseConv` layers, `mb_formulation="muskingum_continuity"`,
+`mb_residual_bound=8.0`, `mb_K_min_dt=0.002`, `nnz(P)=2 647 301`. 50-step window.
+Persisted to that run's `metrics/performance.toml` (`rollout_benchmark`).
+
+| Device | Mode | Per-member median | Per-member speedup |
+|---|---|---|---|
+| GPU | single | **8.36 ms/step** | — |
+| GPU | ensemble B=16 | **4.11 ms/step/member** | **2.03×** |
+
+Observations:
+- The **full-domain hybrid single-step (8.36 ms)** is almost identical to the
+  **323-node proxy single-step (7.73 ms)** — at these sizes the GPU is still
+  largely launch-latency bound, so an 25× node increase barely moves the
+  per-step wall time. The two SpMMs (`nnz(P)=2.6 M`) have not yet overtaken the
+  launch floor.
+- Ensemble per-member speedup is **lower at full domain (2.03×) than at the
+  323-node proxy (11.39×)**: at 8235 nodes each member already carries enough
+  arithmetic to fill more of the GPU, so there is less launch latency left to
+  amortise, and 16 members compete for the 4 GB budget. This is the expected
+  direction — batching helps most when the single-member step is most
+  latency-starved.
+- This supersedes the "re-baseline needs a ≥16 GB GPU" caveat **for inference**:
+  the surrogate-vs-Wflow inference number can be taken locally. A ≥16 GB GPU is
+  still needed only for full-domain **training** at 8 layers.
+
+---
+
 # STATUS AS OF 04-11-2026 (post-restructure r1-r7 re-assessment; muskingum_continuity hybrid)
 
 ## SUMMARY
@@ -42,10 +81,11 @@ split into `decoder_delta` (encode→process→decode) + `apply_formulation`
 hidden 64, **8** `SparseConv` layers, `mlp_layers=2`,
 `mb_formulation="muskingum_continuity"` (backbone only, `mb_residual_bound=0`),
 `mb_K_min_dt=0.01`. Chosen as the most recent trained run that loads cleanly
-under the restructured `load_prep`/`load_model` API. `sava_v081` (8235 nodes)
-still does not fit the 4 GB laptop GPU. **Not comparable to the archived 8235-node
-/ 3-layer figures**, and not directly comparable to the 02-09 `θ`-kinematic-wave
-numbers below (different, heavier formulation).
+under the restructured `load_prep`/`load_model` API. The full `sava_v081` domain
+(8235 nodes) does not fit the 4 GB GPU **for training** (BPTT memory); it **does**
+fit for inference — see the full-domain E25 addendum above. **Not comparable to
+the archived 8235-node / 3-layer figures**, and not directly comparable to the
+02-09 `θ`-kinematic-wave numbers below (different, heavier formulation).
 
 Persisted artefacts:
 [experiments/sava_small_v081_e26_backbone_only/sava_small_v081_e26_backbone_only_hps01_s01/metrics/performance.toml](../experiments/sava_small_v081_e26_backbone_only/sava_small_v081_e26_backbone_only_hps01_s01/metrics/performance.toml)
@@ -145,9 +185,11 @@ A/B scripts (`typecheck_forward.jl`, `diag_overhead.jl`,
    `h_pre`, `h_phys`, readout de/renormalise — ~12 broadcasts) into fewer
    kernels; profile with `CUDA.@profile`. Now worth more than for θ-KW because
    the hybrid has twice the physics. See TODO §7.
-4. **Re-baseline on `sava_v081` (8235 nodes) on a ≥16 GB GPU** for the real
-   surrogate-vs-Wflow number and to confirm the `R`-readout scaling hypothesis.
-   See TODO §6.
+4. **Re-baseline on `sava_v081` (8235 nodes).** Full-domain **inference** now
+   has a local number (E25 addendum above: GPU single 8.36 ms/step, B=16
+   4.11 ms/step/member). Still open: full-domain **training** needs a ≥16 GB
+   GPU (BPTT memory), and the `R`-readout scaling hypothesis should be confirmed
+   there. See TODO §6.
 
 ---
 
