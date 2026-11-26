@@ -126,7 +126,130 @@ Experiment configs live under `experiments/`. Newest at the top.
 
 ---
 
+# E25 MODEL-PERFORMANCE DIAGNOSTICS (full-domain, post-hoc analysis)
+
+Post-hoc analysis of the adopted full-domain base **E25** (`sava_v081`, `muskingum_continuity`,
+`mb_K_min_dt = 0.002`, `mb_residual_bound = 8.0`). All numbers are from the single continuous
+autoregressive free rollout (`*_pred.nc`, no teacher forcing, no resets). Generating scripts
+are noted per subsection.
+
+## 1. Test vs validation generalization
+The model generalizes cleanly to the unseen **test** period (last 10%, ~3.1 yr, 2002-11→2005-12),
+generated post-hoc since only train+val were produced during training.
+
+| metric | val | test |
+|---|---|---|
+| river_q median per-cell NSE | 0.985 | **0.989** |
+| nodes with NSE < 0 | 0.12 % | **0.12 %** (10/8235) |
+| pooled KGE (r, β) | ≥0.952 | **0.960** (0.97, 1.00) |
+| high-flow bias (top percentile) | −18.7 % | −14.2 % |
+| mass-balance volume bias | −3.04 % | −3.40 % |
+
+Rollout is stable over the full horizon in both splits (windowed NSE flat, no lead-time decay);
+window-to-window swings are **seasonal, not drift**. No surprises in test.
+*Scripts: `test_vs_val_summary.jl`, `skill_vs_rollout_time.jl`.*
+
+## 2. Mass balance
+- **Necessity:** the `mb_sweep` small-domain ablation (identical config, `enforce_mass_balance`
+  true vs false) shows MB-off **diverges to Float32 overflow within ~3 months** of free rollout
+  (exceeds 2× true max Q by day 92, non-finite by month ~8), while MB-on stays bounded over the
+  full 5.2 yr. The hard constraint is what makes multi-year rollouts possible. *(`mb_necessity_demo.jl`)*
+- **Closure (E25):** total stored water V(t)=Σ hᵢwᵢlᵢ tracks truth with **NSE 0.93, r 0.97,
+  volume bias −3.0 %**, and storage drift of only **+0.37 % over 6.2 yr** — the budget closes, no
+  leak/accumulation as the rollout ages. The −3 % bias is the volumetric signature of high-flow
+  under-prediction (ΔV dips most negative at flood crests). *(`mass_balance_figure.jl`)*
+
+## 3. Flow regimes — error is concentrated in high flows / peaks
+Decomposition of the pooled time-averaged error by true-flow band:
+- **Upper 20 % of flows → ~52 % of MAE, ~65 % of MSE**; top 1 % → 18.7 % of MSE (19× its time share).
+- Median % error: **peaks ~31 %, high flow ~26 %, monthly-mean ~3 %** — the model gets the
+  water balance right but mistimes/mis-scales flood peaks (daily error averages out monthly).
+- Peak error is **inherited (advected), not locally injected** (~9 % local share at the outlet).
+- Low-flow % error is high but is a **denominator artifact** (small absolute error ÷ near-zero
+  recession flow), not a real skill loss.
+*Scripts: `skill_vs_flow_magnitude.jl`, `error_mass_by_flow_band`, `subcatch_mainstem_regimes.jl`.*
+
+## 4. Subcatchment scale
+- **Error accumulation is area-dominated, not confluence-dominated**: partial Spearman of outlet
+  error vs area|#merges = 0.79 (full) / 0.69 (small); vs #merges|area ≈ −0.1 (collapses).
+  *(`subcatch_error_vs_topology.jl`)*
+- **Generate→transport crossover at ~1–3000 km²**: below it the model *generates* error locally
+  (local share ≈ 1, all headwaters); above it error is *inherited*. Holds for high/peak/monthly;
+  **low flow stays locally generated to ~10,000 km²** (little water transported at base flow).
+  *(`subcatch_error_size_distribution.jl`, `subcatch_size_composition_regimes.jl`)*
+- **Relative RMSE is roughly scale-independent (~19–41 %)** — absolute-RMSE growth downstream is
+  purely a flow-magnitude artifact. *(`subcatch_size_rmse_nse.jl`)*
+- **Peak timing is excellent and scale-robust**: median lag 0 d, 67 % exact, 95 % within ±1 d,
+  98 % detection; mild late bias; degrades only to ±1 d at the largest rivers. The peak weakness
+  is **magnitude, not timing**. *(`peak_timing_analysis.jl`)*
+
+## 5. KGE components (the "why")
+- **β ≈ 1.000 at every scale** → water balance is essentially perfect (MB working); downstream
+  skill loss is **not bias**.
+- **α (variability ratio) is the problem**: for discharge α falls monotonically downstream
+  (0.99→0.92) — progressive peak-amplitude damping as error accumulates.
+- **Water level has a two-mechanism, inverted-U skill vs scale**, confirmed by α:
+  - *Headwaters (mechanism 1):* stage is **over-dispersed at crests (α_h up to 1.64)** while
+    discharge is near-perfect (α_q≈0.97, β_q≈0.98) — the model's state is too variable but MB
+    pins the **flux**, so the excess variance surfaces only in the rating-derived **stage**.
+  - *Large catchments (mechanism 2):* **both q and h degrade together** (α, r, β all < 1;
+    β↓0.73–0.77) — shared advective accumulation + emerging crest-volume bias + timing decorrelation.
+  - The two arms **cross at ~3000–9000 km²**, where water-level KGE is best (the inverted-U).
+    Discharge has no U because MB eliminates the headwater arm, leaving only the downstream decline.
+*Scripts: `subcatch_size_rmse_nse.jl` (`--qvar river_h`), `subcatch_regime_skill.jl`,
+`subcatch_regime_size_skill.jl`, `subcatch_regime_size_components.jl`.*
+
+**Actionable implication:** every binding weakness is an **α / high-flow-amplitude** problem
+(headwater stage over-dispersion + downstream peak damping), not a water-balance one. A
+high-flow / peak-weighted or FHV loss term — pushing α toward 1 at both ends — is the targeted
+next lever; timing, stability, and conservation need no work.
+
+---
+
 # COMPLETED
+
+> **★ E27 (2026-11-09) — GNN DEPTH reduction (8 → 3 message-passing layers) is a strong
+> speed/accuracy trade: 2.24× faster training at ~flat spatial river_h & q —
+> `sava_v081_e27_fulldomain_3layers` (slurm-288834).** Single-seed, single-variable A/B vs E25
+> (the adopted full-domain base): `nlayers 8 → 3`, everything else frozen (floor 0.002, bound 8.0,
+> width 64, E25 as-run LR). The question was how much accuracy a shallower, cheaper processor costs.
+>
+> | metric | E25 (8 layers) | **E27 (3 layers)** |
+> |------|------|------|
+> | **training wall-clock** | 14.84 h (213.6 s/it) | **6.62 h (95.38 s/it)** |
+> | **per-iter cost ratio** | 1.00 | **0.447 (2.24× faster)** |
+> | spatial-median river_h NSE | 0.868 | 0.862 |
+> | per-node river_h NSE — mean | 0.718 | 0.678 |
+> | per-node river_h NSE — p10 / median | 0.563 / 0.867 | 0.559 / 0.862 |
+> | frac of nodes river_h NSE < 0 | 1.03 % | 1.07 % |
+> | q pooled KGE | 0.952 | 0.948 |
+> | q peak_ratio | 0.989 | 1.008 |
+> | per-node q NSE median / p10 | — / — | 0.9865 / 0.893 |
+> | `backbone_rho_max` | 0.8455 | **0.8455** |
+> | `frac_cap_neg` / `frac_cap_pos` | 0.0013 / 0.0 | 0.0012 / 0.0 |
+> | volume_pbias | −3.04 % | −0.50 % |
+> | **fixed-30d RMSE** | **69.9** | **78.1 (+12 %)** |
+> | fixed-30d highflow RMSE | 68.2 | **84.9 (+24 %)** |
+> | fixed-30d final_peak_ratio (frac_gt2) | — (0) | 1.73 (0) |
+>
+> **The per-iter cost drops to 0.447× (2.24× faster), almost exactly the predicted ~3/8 processor
+> scaling plus fixed encode/decode/backbone-solve overhead — and the spatial skill barely moves.**
+> Spatial-median river_h NSE falls only 0.868 → 0.862 (within seed noise), the per-node tail is
+> essentially unchanged (mean 0.718 → 0.678, p10 0.563 → 0.559, frac < 0 1.03 % → 1.07 %), and q is
+> untouched (KGE 0.948, peak_ratio 1.008, per-node q NSE median 0.9865). **Stability is identical**
+> — `backbone_rho_max` = 0.8455 to the digit (the parameter-free backbone sets stability, not GNN
+> depth, exactly as E24/E26 established), `frac_gt2` stays 0, and the cap usage is unchanged.
+>
+> **The one real cost is deep-horizon rollout accuracy.** The 30-day fixed-horizon RMSE rises 69.9 →
+> 78.1 (+12 %), the high-flow RMSE 68.2 → 84.9 (+24 %), and the final peak_ratio drifts to 1.73 —
+> the signature of the **smaller 3-hop receptive field under-correcting over long rollouts** (each
+> step a node gathers context from 3 upstream hops instead of 8). 1-step and spatial skill hold; only
+> the compounding deep-horizon correction degrades, and even then it never destabilises (frac_gt2 0).
+>
+> **Decision.** 3 layers is a strong default when wall-clock matters — **2.24× faster at ~flat
+> spatial river_h & q**, paying only a ~12–24 % deep-horizon RMSE premium. Keep 8 layers when
+> deep-horizon peak timing is the priority. If a middle ground is wanted, a **4–5 layer** intermediate
+> is the next probe to recover the fixed-horizon gap at < 8-layer cost.
 
 > **★★ E25 (2026-11-04) — the full-domain `mb_K_min_dt` floor refined to 0.002; the residual tail
 > predicted by the model-free estimator is cleaned out — `sava_v081_e25_fulldomain_kmin002`

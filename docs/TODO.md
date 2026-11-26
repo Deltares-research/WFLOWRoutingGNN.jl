@@ -7,6 +7,67 @@ behind a toggle so it can be A/B-tested against current behaviour.
 
 ---
 
+# Inference container — Manning roughness scenario
+
+Package inference for an existing trained model, with a spatial roughness
+adjustment and no training or per-scenario baseline run. The current `infer_run`
+operates on prepared train/validation splits and reference states; the new
+workflow must also accept an arbitrary requested window and forcing without
+requiring ground-truth q/h throughout the window.
+
+- [ ] Define and document a TOML inference configuration: trained run/artifact
+      path, input forcing and grid paths, output directory, simulation start/end,
+      CPU/GPU device, spin-up duration (initial default 14 days), and scenario
+      bounding box in latitude/longitude, positive finite Manning multiplier and application
+      timing (during spin-up or starting at the output window).
+- [ ] Load the trained weights **and their matching saved model settings,
+      topology, node-to-grid mapping, training normalization and physical
+      postscales**. Validate artifact/version compatibility and input grid,
+      units, timestep, timestamps and forcing coverage, including spin-up;
+      report invalid or missing inputs explicitly. Do not refit normalization
+      on the inference or scenario data.
+- [ ] Initialize q and h to zero in physical units, then apply the saved
+      normalization. Run the full network with preceding forcing for the
+      configured spin-up and emit only the requested window. Specify and test
+      the initial-state/forcing timestamp convention and output endpoints.
+- [ ] Apply the multiplier to Manning roughness in physical units for river nodes
+      inside the latitude/longitude bounding box using the existing node mapping,
+      before applying the **original** static-feature normalization. Validate
+      coordinate compatibility with the input grid; do not silently interpret
+      projected coordinates as latitude/longitude. Do not modify the source data;
+      reject invalid bounds or factor and report how many nodes were affected.
+      Preserve the rest of the domain.
+- [ ] Reuse the existing model-loading, rollout and NetCDF-writing functionality
+      where appropriate, without invoking training or requiring validation truth.
+      Write Wflow-compatible gridded q/h and provenance including model and
+      input identifiers, scenario, spin-up, timestamps and device. An individual
+      scenario run must not also execute a baseline run.
+- [ ] Build a reproducible inference image pinned to compatible Julia and
+      project dependencies. Put any new launcher scripts in `scripts/` and copy
+      them into the image **at build time**; launch requires no script mount.
+      Document mounting the config and model/input data read-only and an output
+      directory writable, including container-visible paths.
+- [ ] Support CPU and NVIDIA GPU execution. Document host driver, NVIDIA
+      Container Toolkit and Docker GPU access (including Windows/WSL 2 where
+      relevant); when GPU is explicitly requested, check CUDA availability and
+      fail clearly rather than silently switching to CPU.
+- [ ] Test factor 1 against an existing reference rollout, bounding-box
+      selection and unchanged input data, normalization round trips, spin-up
+      alignment and output shape/timestamps, missing/incompatible inputs, and
+      CPU/GPU agreement within tolerances where GPU is available. Smoke-test the
+      built image using only the documented launch-time mounts.
+- [ ] Validate the provisional 14-day spin-up across additional dates, flow
+      regimes and locations by comparing cold-start and Wflow-initialized
+      rollouts. The initial local check covered three small-Sava validation
+      starts and basin-wide RMSE only. Compare selected roughness scenarios
+      against Wflow for q/h peaks, timing and mass balance; the hybrid backbone
+      remains based on training statistics, so roughness sensitivity is not
+      guaranteed to be physically accurate.
+- Touch: `src/pipeline.jl`, `src/rollout.jl`, `src/preprocess.jl` as needed,
+  `scripts/`, container build files, relevant tests and user documentation.
+
+---
+
 # Code restructuring — 4-stage pipeline + mass-balance separation
 
 **DONE (shipped 2026-10-21).** The restructure landed as R1–R7 + the performance
@@ -1064,8 +1125,11 @@ Each item should land behind a toggle / be A/B-tested with the existing
 
 Suggested order: Rec 1 → Rec 2 (biggest, lowest-risk wins) → Rec 3 → Rec 4.
 Recs 1-3 are independent and can be parallelised; Rec 4 just needs hardware
-access. Every perf claim must be backed by a persisted `performance.toml` diff,
-not source inspection.
+access. Recs 5-7 are the kernel-profile-driven inference wins added after the
+E25 GPU `CUDA.@profile` (Rec 5 merge-GEMMs is independent; Rec 6 CUDA-graph
+capture depends on Rec 1 + an allocation-free step; Rec 7 is diagnostic-first).
+Every perf claim must be backed by a persisted `performance.toml` diff, not
+source inspection.
 
 ### Rec 1 — Parameterise the adjacency fields (highest priority, both devices)
 
@@ -1161,6 +1225,140 @@ Goal: real surrogate-vs-Wflow number + test the `R`-readout scaling hypothesis
 - [ ] **Acceptance:** `performance.toml` written for the full-domain run;
       PERFORMANCE.md SUMMARY updated with the 8235-node inference/rollout figures.
 - Touch: `scripts/*`, `docs/PERFORMANCE.md` (no source change).
+
+### Rec 5 — Merge the two per-layer dense GEMMs (`SparseConv`, both devices)
+
+Goal: collapse the two per-layer dense matmuls (`W_self·h` + `W_neigh·neigh`,
+19 `sgemm` launches/forward in the E25 GPU profile) into **one** GEMM over
+stacked features. Fewer launches, wider/better-occupancy GEMM in the
+launch-bound regime; a clearer win on CPU (one BLAS call). Semantics
+bit-identical.
+
+Evidence: `scripts/profile_forward.jl` on E25 (per forward) — `ampere_sgemm_nn`
+11 calls / 0.44 ms + `ampere_sgemm_nt` 8 calls / 0.37 ms; GPU busy 2.90 ms but
+wall 6.35 ms ⇒ ~45 % host-side launch/alloc even at 8235 nodes.
+
+Sketch:
+
+```julia
+struct SparseConv{M<:AbstractMatrix{Float32}, V<:AbstractVector{Float32}, F,
+                  SA<:AbstractMatrix{Float32},
+                  SB<:Union{Nothing,AbstractMatrix{Float32}}} <: GNNLayer
+    W          :: M    # (out, 2·in) = hcat(W_self, W_neigh)
+    bias       :: V
+    σ          :: F
+    A          :: SA
+    A_batched  :: SB
+    batch_size :: Int
+end
+Flux.@layer SparseConv trainable=(W, bias)
+Functors.@functor SparseConv (W, bias)
+
+function (l::SparseConv)(::GNNGraph, h::AbstractMatrix{Float32})
+    H, N_total = size(h); N_per = size(l.A, 1)
+    neigh = if N_total == N_per
+        (_topology_mul(l.A, h'))'
+    elseif !isnothing(l.A_batched) && N_total == l.batch_size * N_per
+        (_topology_mul(l.A_batched, h'))'
+    else
+        B  = N_total ÷ N_per
+        h2 = reshape(permutedims(reshape(h, H, N_per, B), (1,3,2)), H*B, N_per)
+        n2 = (_topology_mul(l.A, h2'))'
+        reshape(permutedims(reshape(n2, H, B, N_per), (1,3,2)), H, N_total)
+    end
+    l.σ.(l.W * vcat(h, neigh) .+ l.bias) .+ h     # one GEMM instead of two
+end
+# constructor: W = hcat(glorot(out,in), glorot(out,in))
+```
+
+- [ ] Replace `W_self`/`W_neigh` with a single `W = hcat(W_self, W_neigh)`
+      `(out, 2·in)`; update struct, `@layer`/`@functor`, `gpu`/`cpu`,
+      `precompute_batched`, and the constructor's Glorot init.
+- [ ] **Migration:** old `model.jld2` checkpoints store `W_self`/`W_neigh`
+      separately — add a load shim that `hcat`s them into `W` so existing trained
+      runs (e25, e26, …) still load. Do **not** silently drop old weights.
+- [ ] Keep the forward **bit-identical** (`hcat(W_self,W_neigh)·vcat(h,neigh) ==
+      W_self·h + W_neigh·neigh`); verify in `test/test_gnn.jl` against saved
+      reference output.
+- [ ] **Acceptance:** `scripts/decomp_forward.jl` + `benchmark_rollout.jl` on an
+      **idle** machine show fewer `sgemm` launches and equal-or-better per-step
+      time, CPU and GPU; `scripts/profile_forward.jl` confirms the GEMM count
+      drop. Watch the added `vcat` temporary (one of the 99 allocs/forward) — if
+      it regresses CPU, write `h`/`neigh` into a pre-sized scratch via `copyto!`.
+- Touch: `src/gnn.jl` (`SparseConv` struct + forward + `gpu`/`cpu`/
+  `precompute_batched` + constructor), `src/pipeline.jl` (`load_model` weight
+  shim), `test/test_gnn.jl`.
+
+### Rec 6 — CUDA-graph capture of the rollout step (highest GPU inference win)
+
+Goal: collapse the ~74 kernel launches/forward and the ~45 % host-side latency
+by capturing one rollout step into a replayable CUDA graph and replaying it each
+timestep. Rollout is the ideal target: fixed shapes, identical kernel sequence
+every step. **Hard prerequisite:** the captured region must be allocation-free
+and in-place (today the step does 99 pool allocs/forward), so this depends on
+Rec 1 (type instability) and a new in-place `forward!`.
+
+Evidence: `scripts/profile_forward.jl` on E25 (per forward) —
+`cuMemAllocFromPoolAsync` 99 calls, `cudaLaunchKernel`+`cuLaunchKernel` 74
+launches, `cuMemcpyHtoDAsync` 40 copies; GPU busy 2.90 ms vs wall 6.35 ms.
+
+Sketch (two stages):
+
+```julia
+# Stage 1 — allocation-free, in-place step (thread pre-allocated scratch,
+# use mul!/@. everywhere; ping-pong the state buffer, no reassignment):
+forward!(state_buf, model_d, g0_d, state, f_t, static_d, f_next)
+state, state_buf = state_buf, state
+
+# Stage 2 — capture once, replay each step (verify API names vs installed CUDA.jl):
+forward!(state_buf, model_d, g0_d, state, view(forcing_d,:,:,1), static_d, view(forcing_d,:,:,2))
+CUDA.synchronize()
+graph = CUDA.capture() do
+    forward!(state_buf, model_d, g0_d, state, f_slot, static_d, f_next_slot)
+end
+exec = CUDA.instantiate(graph)
+for t in 1:T
+    copyto!(f_slot,      view(forcing_d, :, :, t))
+    copyto!(f_next_slot, view(forcing_d, :, :, min(t+1, T_max)))
+    copyto!(state,       state_buf)
+    CUDA.launch(exec)                 # one host call replays the whole step
+    states_d[:, :, t] = state_buf
+end
+```
+
+- [ ] **Prereq:** land Rec 1, then add an in-place `forward!(out, model, g, state,
+      f_t, static, f_next)` that threads pre-allocated scratch through
+      encoder/processor/decoder (`mul!`, in-place `@.` broadcasts) so the
+      steady-state step does **zero** pool allocations. Confirm with
+      `scripts/profile_forward.jl` (`cuMemAllocFromPoolAsync` → ~0 in the loop).
+- [ ] Add a CUDA-graph capture/replay path to `rollout` (and `rollout_ensemble`)
+      in `src/rollout.jl`, behind a keyword (e.g. `use_cuda_graph::Bool=false`)
+      so the plain path stays as a correctness reference. Verify the exact
+      capture→instantiate→replay API against the installed CUDA.jl version.
+- [ ] Capture **per shape**: one graph for single rollout, one per ensemble `B`.
+      Update inputs only via `copyto!` into persistent slots; never reassign.
+- [ ] **Acceptance:** `scripts/benchmark_rollout.jl` on an **idle** machine shows
+      a per-step speedup for both single and B=16 (expect the larger gain where
+      the step is most launch-bound); rolled-out states bit-identical to the
+      non-captured path (same model, forcing, seed).
+- Touch: `src/rollout.jl` (in-place `forward!` + graph path), `src/gnn.jl`
+  (in-place forward helpers), `scripts/benchmark_rollout.jl`.
+
+### Rec 7 — Investigate the 40 host→device copies/forward (diagnostic first)
+
+Goal: all rollout inputs are pre-staged on the GPU, yet the E25 profile shows
+**40 `cuMemcpyHtoDAsync`/forward**. If these are per-step scalar uploads or
+cuSPARSE workspace, hoist them to device constants once. **Speculative** — do
+the trace before any code change.
+
+- [ ] Run a finer `CUDA.@profile` (or NSight) trace to attribute the 40 HtoD
+      copies to a call site (model scalars? cuSPARSE descriptors? `vcat` of a
+      host array?).
+- [ ] Only then: hoist any per-step host→device scalar to a device constant
+      created once outside the loop.
+- [ ] **Acceptance:** `scripts/profile_forward.jl` shows the HtoD count drop with
+      bit-identical output.
+- Touch: TBD after the trace (likely `src/gnn.jl` / `src/massbalance.jl`).
 
 ### Cross-cutting guardrails
 
