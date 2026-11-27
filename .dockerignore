@@ -1,0 +1,17 @@
+.git
+.gitignore
+.copilot
+LocalPreferences.toml
+test
+test_data
+docs
+models
+scripts/*
+!scripts/infer_scenario.jl
+*.nc
+*.jld2
+*.log
+*_out.txt
+slurm-*.out
+*.png
+*.mp4

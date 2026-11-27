@@ -108,9 +108,12 @@ function write_regrid_to_netcdf(
 
         fill_val = NaN32
         for (vname, raster) in grids
+            attrs = ["long_name" => vname]
+            vname == "river_q" && push!(attrs, "units" => "m^3 s^-1")
+            vname == "river_h" && push!(attrs, "units" => "m")
             v = defVar(ds, vname, Float32, ("lon", "lat", "time");
                        fillvalue = fill_val,
-                       attrib    = ["long_name" => vname])
+                       attrib    = attrs)
             for t in 1:T
                 v[:, :, t] = replace(raster[:, :, t], NaN32 => missing)
             end

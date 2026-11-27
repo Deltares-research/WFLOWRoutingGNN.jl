@@ -78,6 +78,9 @@ export regrid, write_regrid_to_netcdf, load_regrid_nc, load_regrid_times,
        river_q_performance_metrics,
        SPATIAL_METRIC_NAMES, RAMP_LABELS, RAMP_EDGES
 
+include("inference.jl")
+export parse_scenario_config, inference_scenario, SCENARIO_CONFIG_VERSION
+
 include("consistency.jl")
 export river_layout, read_river_series, upstream_sum, MB_SCHEMES, mb_scheme_residuals,
        residual_summary, graph_topology_checks, river_mask_consistency,

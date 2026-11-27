@@ -15,39 +15,39 @@ operates on prepared train/validation splits and reference states; the new
 workflow must also accept an arbitrary requested window and forcing without
 requiring ground-truth q/h throughout the window.
 
-- [ ] Define and document a TOML inference configuration: trained run/artifact
+- [x] Define and document a TOML inference configuration: trained run/artifact
       path, input forcing and grid paths, output directory, simulation start/end,
       CPU/GPU device, spin-up duration (initial default 14 days), and scenario
       bounding box in latitude/longitude, positive finite Manning multiplier and application
       timing (during spin-up or starting at the output window).
-- [ ] Load the trained weights **and their matching saved model settings,
+- [x] Load the trained weights **and their matching saved model settings,
       topology, node-to-grid mapping, training normalization and physical
       postscales**. Validate artifact/version compatibility and input grid,
       units, timestep, timestamps and forcing coverage, including spin-up;
       report invalid or missing inputs explicitly. Do not refit normalization
       on the inference or scenario data.
-- [ ] Initialize q and h to zero in physical units, then apply the saved
+- [x] Initialize q and h to zero in physical units, then apply the saved
       normalization. Run the full network with preceding forcing for the
       configured spin-up and emit only the requested window. Specify and test
       the initial-state/forcing timestamp convention and output endpoints.
-- [ ] Apply the multiplier to Manning roughness in physical units for river nodes
+- [x] Apply the multiplier to Manning roughness in physical units for river nodes
       inside the latitude/longitude bounding box using the existing node mapping,
       before applying the **original** static-feature normalization. Validate
       coordinate compatibility with the input grid; do not silently interpret
       projected coordinates as latitude/longitude. Do not modify the source data;
       reject invalid bounds or factor and report how many nodes were affected.
       Preserve the rest of the domain.
-- [ ] Reuse the existing model-loading, rollout and NetCDF-writing functionality
+- [x] Reuse the existing model-loading, rollout and NetCDF-writing functionality
       where appropriate, without invoking training or requiring validation truth.
       Write Wflow-compatible gridded q/h and provenance including model and
       input identifiers, scenario, spin-up, timestamps and device. An individual
       scenario run must not also execute a baseline run.
-- [ ] Build a reproducible inference image pinned to compatible Julia and
+- [x] Build a reproducible inference image pinned to compatible Julia and
       project dependencies. Put any new launcher scripts in `scripts/` and copy
       them into the image **at build time**; launch requires no script mount.
       Document mounting the config and model/input data read-only and an output
       directory writable, including container-visible paths.
-- [ ] Support CPU and NVIDIA GPU execution. Document host driver, NVIDIA
+- [x] Support CPU and NVIDIA GPU execution. Document host driver, NVIDIA
       Container Toolkit and Docker GPU access (including Windows/WSL 2 where
       relevant); when GPU is explicitly requested, check CUDA availability and
       fail clearly rather than silently switching to CPU.
@@ -56,6 +56,17 @@ requiring ground-truth q/h throughout the window.
       alignment and output shape/timestamps, missing/incompatible inputs, and
       CPU/GPU agreement within tolerances where GPU is available. Smoke-test the
       built image using only the documented launch-time mounts.
+      **UNVERIFIED — execution unavailable in this session:** the existing
+      test suite contains the targeted CPU/reference/bbox/normalization/spin-up
+      coverage, but this worktree could not launch its Julia executable. Docker
+      Desktop was reachable as a client but the daemon was denied access, and
+      therefore no Docker or Docker-GPU smoke test was executable. The host has
+      an NVIDIA RTX A1000 Laptop GPU, but Julia/CUDA agreement and container GPU
+      access remain unverified.
+      **Update 27-11-2026 (user-reported):** the rebuilt image ran the Sava
+      scenario successfully on CPU and on GPU (`--gpus all`) with only the
+      documented mounts. CPU/GPU numerical agreement of those outputs has not
+      yet been compared.
 - [ ] Validate the provisional 14-day spin-up across additional dates, flow
       regimes and locations by comparing cold-start and Wflow-initialized
       rollouts. The initial local check covered three small-Sava validation
@@ -63,8 +74,22 @@ requiring ground-truth q/h throughout the window.
       against Wflow for q/h peaks, timing and mass balance; the hybrid backbone
       remains based on training statistics, so roughness sensitivity is not
       guaranteed to be physically accurate.
+      **UNVERIFIED — no additional suitable execution/reference set was
+      available:** 51 complete trained small-Sava run directories were
+      inventoried, along with the local test-model static/forcing/Wflow fixture,
+      but no additional 14-day Wflow cold-versus-initialized reference runs or
+      trained roughness-vs-Wflow scenario set could be executed here. Do not
+      infer completion from the existing basin-wide check.
 - Touch: `src/pipeline.jl`, `src/rollout.jl`, `src/preprocess.jl` as needed,
   `scripts/`, container build files, relevant tests and user documentation.
+
+## Inference container — reduce first-call compilation (ABANDONED 27-11-2026)
+
+See DECISIONS.md, "DECIDED 27-11-2026 — ABANDONED". A PackageCompiler
+sysimage build was implemented but its build stage repeatedly ran out of memory
+(signal 9 / BuildKit EOF), and the user judged the optimization not worth it.
+The container stays on the single-stage image with runtime JIT compilation on
+the first model call; the sysimage changes are reverted. Nothing to pick up.
 
 ---
 

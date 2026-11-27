@@ -6,6 +6,52 @@ note that holds the full reasoning. Newest at the top.
 ---
 
 
+# DECIDED 27-11-2026 — ABANDONED: sysimage compile-latency optimization
+
+The PROPOSED 27-11-2026 entry below (move first-call compilation into the
+inference image) is **not pursued**. The PackageCompiler sysimage build stage
+was killed for lack of memory (signal 9 with the three-target portable CPU
+string; BuildKit EOF with a single `x86-64-v3` target at ~9.7 GB Docker memory,
+and still failing after raising WSL memory on a 32 GB host). The user judged
+the remaining startup cost acceptable relative to the build complexity, so the
+container stays on the previous single-stage image (package precompilation only)
+and accepts runtime JIT compilation on the first model call. Revisit only if
+startup latency becomes a bottleneck (e.g. many short scenario runs); a
+lighter PrecompileTools workload or a long-running inference process would then
+be the first options.
+
+---
+
+
+# PROPOSED 27-11-2026
+
+## Inference container: move first-call compilation out of each container run
+
+**What.** Reduce per-run JIT compilation in the inference image in two stages.
+(1) Run a representative CPU inference workload on a small bundled fixture
+during `docker build`: artifact loading, forcing/static NetCDF reading, cold
+initialization, a short rollout and output writing. (2) Because `docker build`
+has no GPU access even on a GPU host, evaluate a separate GPU-enabled step
+(`docker run --gpus all`) that exercises the same workload on CUDA and persists
+the compiled result, preferably as a PackageCompiler sysimage copied into the
+final image. Fall back to a baked workload only if the sysimage is impractical.
+
+**Why.** A timed compilation trace of the Sava GPU scenario showed substantial
+runtime compilation outside the reported rollout steps: JLD2 artifact loading
+(~11 s entry), GPUCompiler/LLVM (~5–6 s entries), the rollout wrapper (~3 s,
+including the untimed warm-up) and GPU model calls (~1–2 s each). Trace times
+are nested and overlapping, so they do not sum to wall-clock time; the measured
+gain must come from total container time. The 0.35 s maximum rollout step was
+measured after warm-up and did not reflect the startup cost.
+
+**Limits.** GPU kernel/PTX compilation may still occur at runtime, and a
+GPU-built sysimage may be tied to the build machine's CPU target, CUDA runtime
+and driver. Results must remain numerically unchanged; this is a startup-latency
+optimization only. Trace evidence: `experiments/sava_v081_inference_check/output_gpu/trace_gpu.jl`.
+
+---
+
+
 # DESIGN NOTE 30-10-2026
 
 ## Residual-on-a-physics-baseline is necessary but not sufficient — it does not rescue theta

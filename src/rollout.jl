@@ -16,6 +16,8 @@ Arguments:
                 to this device before the rollout; results are always returned on CPU.
 - `timesteps` : number of autoregressive steps to perform. Must be ≤ `T`.
                 `nothing` (default) means all `T` steps.
+- `initial_state` : optional `(n_state, n_nodes)` state replacing
+                `g0.ndata.state`, for continuing a segmented rollout.
 - `return_timing` : when `true`, return a `NamedTuple`
                 `(states, step_times, total_time, n_steps)` instead of just the
                 state array — `step_times` is the per-timestep wall time (s).
@@ -27,6 +29,7 @@ function rollout(model, g0::GNNGraph, static::AbstractMatrix{Float32},
                  forcing::AbstractArray{<:Real, 3};
                  device::Symbol = :cpu,
                  timesteps::Union{Int, Nothing} = nothing,
+                 initial_state::Union{Nothing,AbstractMatrix{<:Real}} = nothing,
                  return_timing::Bool = false)
     device in (:cpu, :gpu) || throw(ArgumentError("device must be :cpu or :gpu"))
     dev_fn = device == :gpu ? Flux.gpu : Flux.cpu
@@ -41,7 +44,13 @@ function rollout(model, g0::GNNGraph, static::AbstractMatrix{Float32},
             (1 ≤ timesteps ≤ T_max ? timesteps :
              throw(ArgumentError("timesteps ($timesteps) must be between 1 and $T_max")))
 
-    state  = g0_d.ndata.state
+    state = if isnothing(initial_state)
+        g0_d.ndata.state
+    else
+        size(initial_state) == size(g0.ndata.state) ||
+            throw(ArgumentError("initial_state has shape $(size(initial_state)); expected $(size(g0.ndata.state))"))
+        dev_fn(Array{Float32}(initial_state))
+    end
 
     n_state = size(state, 1)
     n_nodes = size(state, 2)

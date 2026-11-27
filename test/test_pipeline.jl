@@ -2,6 +2,8 @@ using Test
 using JLD2
 using Dates
 using TOML
+using NCDatasets
+using CUDA
 using WflowRoutingGNN
 
 # Stages 1 (preprocess), 2 (train), 3 (infer) and 4 (analyze) on the small test model.
@@ -17,6 +19,29 @@ pl_settings(tmp; loss_type = :mse, steps = [1, 2], daterange = nothing) = (
                   strategy = TrainingStrategy(steps, fill(1, length(steps)), 0.0;
                                               loss_type = loss_type)),
 )
+
+function write_forcing_only(path, source)
+    NCDataset(source, "r") do src
+        lon = Float64.(src["lon"][:])
+        lat = Float64.(src["lat"][:])
+        times = src["time"][:]
+        inwater = src["river_inwater"][:, :, :]
+        NCDataset(path, "c") do dst
+            defDim(dst, "lon", length(lon))
+            defDim(dst, "lat", length(lat))
+            defDim(dst, "time", length(times))
+            defVar(dst, "lon", lon, ("lon",);
+                   attrib = ["standard_name" => "longitude", "units" => "degrees_east"])
+            defVar(dst, "lat", lat, ("lat",);
+                   attrib = ["standard_name" => "latitude", "units" => "degrees_north"])
+            defVar(dst, "time", times, ("time",))
+            forcing_var = defVar(dst, "river_inwater", Float32, ("lon", "lat", "time");
+                                 fillvalue = NaN32)
+            forcing_var.attrib["units"] = "m^3 s^-1"
+            forcing_var[:, :, :] = inwater
+        end
+    end
+end
 
 @testset "preprocess_run / PrepBundle" begin
     mktempdir() do tmp
@@ -135,6 +160,134 @@ end
 
 @testset "infer_run / analyze_run stages" begin
     mktempdir() do tmp
+        @testset "scenario forcing window and dimension order" begin
+            schema = WflowRoutingGNN.SCHEMA_V1
+            for (nlon, nlat, nt) in ((2, 3, 8), (1, 3, 8), (2, 1, 8),
+                                     (2, 3, 1), (1, 1, 1))
+                lon = collect(10.0 .+ (1:nlon))
+                lat = collect(40.0 .+ (1:nlat))
+                times = [DateTime(2001, 1, 1) + Day(t - 1) for t in 1:nt]
+                cells = vec(collect(CartesianIndices((nlon, nlat))))
+                nodes = length(cells) > 1 ? cells[1:end-1] : cells
+                grid = (rows = [i[1] for i in nodes], cols = [i[2] for i in nodes],
+                        nrows = nlon, ncols = nlat)
+                prep = PrepBundle(PREP_SCHEMA_VERSION, "", "river", "", "", 0.0, 0.0,
+                                  1, 86400f0, times, length(nodes), Int[], Int[], grid,
+                                  Dict{String,NamedTuple}(), Dict{String,Vector{Float32}}(),
+                                  zeros(Float32, 0, length(nodes)), nothing, NamedTuple())
+                grid_info = (lon = lon, lat = lat)
+                values = [Float32(r + 10c + 100t)
+                          for r in 1:nlon, c in 1:nlat, t in 1:nt]
+                expected = [values[i[1], i[2], t] for i in nodes, t in 1:nt]
+                full_config = (start = first(times), stop = last(times), spinup_days = 0.0)
+                config = nt == 1 ? full_config :
+                         (start = times[4], stop = times[6], spinup_days = 1.0)
+                selected = nt == 1 ? (1:1) : (3:6)
+                # Missing values outside the saved river nodes must be ignored.
+                length(cells) > 1 && (values[cells[end][1], cells[end][2], :] .= -9999f0)
+
+                function write_case(path, data, perm; reversed = false, case_times = times)
+                    names = ("lon", "lat", "time")
+                    source = reversed ? reverse(reverse(data; dims = 1); dims = 2) : data
+                    NCDataset(path, "c") do out
+                        defDim(out, "lon", nlon)
+                        defDim(out, "lat", nlat)
+                        defDim(out, "time", nt)
+                        defVar(out, "lon", reversed ? reverse(lon) : lon, ("lon",);
+                               attrib = ["standard_name" => "longitude",
+                                         "units" => "degrees_east"])
+                        defVar(out, "lat", reversed ? reverse(lat) : lat, ("lat",);
+                               attrib = ["standard_name" => "latitude",
+                                         "units" => "degrees_north"])
+                        defVar(out, "time", case_times, ("time",))
+                        dims = ntuple(i -> names[perm[i]], 3)
+                        v = defVar(out, "river_inwater", Float32, dims; fillvalue = -9999f0)
+                        v.attrib["units"] = "m^3 s^-1"
+                        v[:, :, :] = permutedims(source, perm)
+                    end
+                end
+
+                for (j, perm) in enumerate(((1, 2, 3), (3, 1, 2), (2, 3, 1),
+                                           (1, 3, 2), (2, 1, 3), (3, 2, 1)))
+                    path = joinpath(tmp, "forcing_$(nlon)_$(nlat)_$(nt)_$j.nc")
+                    write_case(path, values, perm; reversed = j == 3)
+                    result = WflowRoutingGNN._read_scenario_forcing(
+                        path, schema, prep, grid_info, nothing, full_config)
+                    @test result.times == times
+                    @test result.values == expected
+                    window = WflowRoutingGNN._read_scenario_forcing(
+                        path, schema, prep, grid_info, nothing, config)
+                    @test window.times == times[selected]
+                    @test size(window.values) == (length(nodes), length(selected))
+                    @test window.values == expected[:, selected]
+                    @test window.time_axis.init_i == 1
+                    @test window.time_axis.start_i == (nt == 1 ? 1 : 2)
+                    @test window.time_axis.end_i == length(selected)
+                    @test window.time_axis.n_spin == (nt == 1 ? 0 : 1)
+
+                    for bad in (-9999f0, NaN32)
+                        bad_values = copy(values)
+                        bad_values[nodes[1][1], nodes[1][2], first(selected)] = bad
+                        bad_path = joinpath(tmp, "forcing_bad_$(nlon)_$(nlat)_$(nt)_$j.nc")
+                        write_case(bad_path, bad_values, perm; reversed = j == 3)
+                        @test_throws ArgumentError WflowRoutingGNN._read_scenario_forcing(
+                            bad_path, schema, prep, grid_info, nothing, config)
+                        bad_values[nodes[1][1], nodes[1][2], first(selected)] =
+                            values[nodes[1][1], nodes[1][2], first(selected)]
+                        bad_values[nodes[1][1], nodes[1][2], last(selected)] = bad
+                        write_case(bad_path, bad_values, perm; reversed = j == 3)
+                        @test_throws ArgumentError WflowRoutingGNN._read_scenario_forcing(
+                            bad_path, schema, prep, grid_info, nothing, config)
+
+                        if nt > 1
+                            unused_values = copy(values)
+                            unused_values[nodes[1][1], nodes[1][2], 1] = bad
+                            unused_values[nodes[1][1], nodes[1][2], last(selected)+1] = bad
+                            write_case(bad_path, unused_values, perm; reversed = j == 3)
+                            unused = WflowRoutingGNN._read_scenario_forcing(
+                                bad_path, schema, prep, grid_info, nothing, config)
+                            @test unused.values == expected[:, selected]
+                            @test_throws ArgumentError WflowRoutingGNN._read_scenario_forcing(
+                                bad_path, schema, prep, grid_info, nothing, full_config)
+                        end
+                    end
+                    if nt > 1
+                        # Validate the full time axis, even outside the loaded window.
+                        duplicate = copy(times)
+                        duplicate[2] = duplicate[1]
+                        decreasing = copy(times)
+                        decreasing[end] = times[end-1] - Hour(1)
+                        irregular = copy(times)
+                        irregular[2] += Hour(1)
+                        for invalid_times in (duplicate, decreasing, irregular,
+                                              Float64.(1:nt))
+                            bad_path = joinpath(tmp, "forcing_bad_times.nc")
+                            write_case(bad_path, values, perm; case_times = invalid_times,
+                                       reversed = j == 3)
+                            @test_throws ArgumentError WflowRoutingGNN._read_scenario_forcing(
+                                bad_path, schema, prep, grid_info, nothing, config)
+                        end
+                        for invalid_config in (
+                            merge(config, (start = config.start + Hour(1),)),
+                            merge(config, (stop = config.stop + Hour(1),)),
+                            merge(config, (start = first(times),)),
+                            merge(config, (stop = times[3],)),
+                            merge(config, (spinup_days = 0.5,)),
+                        )
+                            @test_throws ArgumentError WflowRoutingGNN._read_scenario_forcing(
+                                path, schema, prep, grid_info, nothing, invalid_config)
+                        end
+                        # No spin-up: one timestamp is enough for a cold-state output.
+                        single_config = (start = times[4], stop = times[4], spinup_days = 0.0)
+                        single = WflowRoutingGNN._read_scenario_forcing(
+                            path, schema, prep, grid_info, nothing, single_config)
+                        @test single.times == times[4:4]
+                        @test single.values == expected[:, 4:4]
+                    end
+                end
+            end
+        end
+
         ds, ms, ts = pl_settings(tmp; daterange = (DateTime(1900), DateTime(2100)))
         run_dir = joinpath(tmp, "pl")
         prep = preprocess_run(ds, ms, ts)
@@ -185,10 +338,197 @@ end
         @test p2 == p_direct
         @test_throws ArgumentError load_model(prep, ms, joinpath(tmp, "nope"))
 
+        # --- Cold-start scenario inference reads forcing only, applies saved
+        # training normalization, includes spin-up alignment and emits the full grid.
+        for split in ("train", "val", "test")
+            rm(joinpath(run_dir, "output", "data", "$split.jld2"))
+        end
+        forcing_file = joinpath(tmp, "forcing_only.nc")
+        write_forcing_only(forcing_file, joinpath(PL_MODEL_PATH, "run_default", "output.nc"))
+        NCDataset(forcing_file, "r") do forcing_ds
+            @test !haskey(forcing_ds, "river_q")
+            @test !haskey(forcing_ds, "river_h")
+        end
+        start_time = prep.times[3]
+        end_time = prep.times[5]
+        lon, lat = NCDataset(joinpath(PL_MODEL_PATH, "staticmaps.nc"), "r") do grid_ds
+            @test !haskey(grid_ds, "wflow_uparea")
+            @test haskey(grid_ds, "gauges_grdc")
+            (grid_ds["longitude"][:], grid_ds["latitude"][:])
+        end
+        scenario_lon = lon[prep.grid.rows[1]]
+        scenario_lat = lat[prep.grid.cols[1]]
+        scenario_config = Dict(
+            "inference" => Dict{String,Any}(
+                "run_dir" => run_dir,
+                "staticmaps" => joinpath(PL_MODEL_PATH, "staticmaps.nc"),
+                "forcing" => forcing_file,
+                "output_dir" => joinpath(tmp, "scenario"),
+                "start" => string(start_time),
+                "end" => string(end_time),
+                "device" => "cpu",
+                "spinup_days" => 1,
+                "forcing_units" => "m^3 s^-1",
+            ),
+            "scenario" => Dict{String,Any}(
+                "lon_min" => scenario_lon,
+                "lon_max" => scenario_lon,
+                "lat_min" => scenario_lat,
+                "lat_max" => scenario_lat,
+                "manning_factor" => 1.0,
+                "application" => "during_spinup",
+            ),
+        )
+        config_file = joinpath(tmp, "scenario.toml")
+        open(config_file, "w") do io
+            TOML.print(io, scenario_config)
+        end
+        default_config = deepcopy(scenario_config)
+        delete!(default_config["inference"], "spinup_days")
+        default_config_file = joinpath(tmp, "scenario_default.toml")
+        open(default_config_file, "w") do io
+            TOML.print(io, default_config)
+        end
+        @test parse_scenario_config(default_config_file).spinup_days == 14
+        forcing_bytes = read(forcing_file)
+        grid_bytes = read(joinpath(PL_MODEL_PATH, "staticmaps.nc"))
+        scenario_result = inference_scenario(config_file)
+        @test scenario_result.n_affected >= 1
+        @test scenario_result.n_timesteps == 3
+        @test read(forcing_file) == forcing_bytes
+        @test read(joinpath(PL_MODEL_PATH, "staticmaps.nc")) == grid_bytes
+        scenario_grid = load_regrid_nc(scenario_result.output_file, vars)
+        scenario_times = load_regrid_times(scenario_result.output_file)
+        @test scenario_times == prep.times[3:5]
+        @test size(scenario_grid["river_q"], 3) == 3
+        @test size(scenario_grid["river_q"])[1:2] ==
+              (prep.grid.nrows, prep.grid.ncols)
+        @test isfile(scenario_result.provenance_file)
+        NCDataset(scenario_result.output_file, "r") do scenario_ds
+            @test scenario_ds["river_q"].attrib["units"] == "m^3 s^-1"
+            @test scenario_ds["river_h"].attrib["units"] == "m"
+        end
+
+        # Factor 1 preserves the trained static features: compare to the
+        # existing rollout API from the same cold physical-zero initialization.
+        parsed_config = parse_scenario_config(config_file)
+        scenario_schema = WflowRoutingGNN.load_schema(prep.wflow_schema)
+        scenario_grid_info = WflowRoutingGNN._scenario_grid(
+            joinpath(PL_MODEL_PATH, "staticmaps.nc"), scenario_schema, prep)
+        forcing_data = WflowRoutingGNN._read_scenario_forcing(
+            forcing_file, scenario_schema, prep, scenario_grid_info,
+            "m^3 s^-1", parsed_config)
+        forcing_norm = WflowRoutingGNN._scenario_forcing_norm(prep, forcing_data.values)
+        zero_state = WflowRoutingGNN._scenario_state0(prep)
+        g0 = WflowRoutingGNN.GNNGraph(prep.edge_src, prep.edge_tgt; num_nodes = prep.n_nodes,
+            ndata = (state = zero_state, forcing = forcing_norm[:, :, 1]))
+        reference_norm = rollout(tr.model, g0, prep.static_arr,
+            forcing_norm; device = :cpu, timesteps = 3,
+            initial_state = zero_state)
+        reference_phys = WflowRoutingGNN._scenario_physical_states(reference_norm, prep)
+        reference_grid = regrid(reference_phys, prep.grid, ms.domain)
+        scenario_nodes = gather_nodes(scenario_grid, prep.grid, ms.domain)
+        reference_nodes = gather_nodes(reference_grid, prep.grid, ms.domain)
+        for (i, var) in enumerate(vars)
+            @test scenario_nodes[i, :, :] ≈ reference_nodes[i, :, :] rtol=1e-5 atol=1e-6
+        end
+        manning_row = findfirst(==("river_manning_n"),
+                                WflowRoutingGNN.DOMAIN_VARS[ms.domain]["static"])
+        static_before = copy(prep.static_arr)
+        changed_static, affected = WflowRoutingGNN._scenario_static(
+            prep, scenario_grid_info, merge(parsed_config, (factor = 1.5,)))
+        @test affected == scenario_result.n_affected
+        @test prep.static_arr == static_before
+        μn = Float32(prep.norm_stats["river_manning_n"].mean)
+        σn = Float32(prep.norm_stats["river_manning_n"].std)
+        for node in 1:prep.n_nodes
+            if scenario_grid_info.lon[prep.grid.rows[node]] == scenario_lon &&
+               scenario_grid_info.lat[prep.grid.cols[node]] == scenario_lat
+                expected_n = ((prep.static_arr[manning_row, node] * σn + μn) * 1.5f0 - μn) / σn
+                @test changed_static[manning_row, node] ≈ expected_n rtol=1e-6
+            else
+                @test changed_static[manning_row, node] == prep.static_arr[manning_row, node]
+            end
+        end
+        @test_throws ArgumentError WflowRoutingGNN._scenario_static(
+            prep, scenario_grid_info,
+            merge(parsed_config, (lon_min = 179.0, lon_max = 180.0,
+                                  lat_min = 89.0, lat_max = 90.0)))
+        @test WflowRoutingGNN._axis_tag("x", Dict("units" => "m")) == :unknown
+        physical_zero = WflowRoutingGNN._scenario_physical_states(
+            reshape(zero_state, size(zero_state)..., 1), prep)
+        for (i, var) in enumerate(vars)
+            μ = WflowRoutingGNN._scenario_norm_vec(
+                prep.norm_stats[var].mean, prep.n_nodes, "$var.mean")
+            scale = Float64.(prep.postscale[var])
+            # Float32 cancellation error in the inverse affine transform is
+            # amplified by the per-node physical postscale.
+            bound = 4 * eps(Float32) .* abs.(Float64.(μ)) .* scale .+
+                    Float64(nextfloat(0f0)) .* (scale .+ 1)
+            @test all(abs.(Float64.(physical_zero[i, :, 1])) .<= bound)
+        end
+
+        # With output_window timing, spin-up must remain unchanged: the first
+        # emitted state is the state reached at the requested start boundary.
+        window_config = deepcopy(scenario_config)
+        window_config["inference"]["output_dir"] = joinpath(tmp, "scenario_window")
+        window_config["scenario"]["application"] = "output_window"
+        window_config["scenario"]["manning_factor"] = 1.5
+        window_file = joinpath(tmp, "scenario_window.toml")
+        open(window_file, "w") do io
+            TOML.print(io, window_config)
+        end
+        window_result = inference_scenario(window_file)
+        window_grids = load_regrid_nc(window_result.output_file, vars)
+        window_nodes = gather_nodes(window_grids, prep.grid, ms.domain)
+        for (i, var) in enumerate(vars)
+            @test window_nodes[i, :, 1] ≈ scenario_nodes[i, :, 1] rtol=1e-5 atol=1e-6
+        end
+        if CUDA.functional()
+            gpu_config = deepcopy(scenario_config)
+            gpu_config["inference"]["device"] = "gpu"
+            gpu_config["inference"]["output_dir"] = joinpath(tmp, "scenario_gpu")
+            gpu_file = joinpath(tmp, "scenario_gpu.toml")
+            open(gpu_file, "w") do io
+                TOML.print(io, gpu_config)
+            end
+            gpu_result = inference_scenario(gpu_file)
+            gpu_grids = load_regrid_nc(gpu_result.output_file, vars)
+            gpu_nodes = gather_nodes(gpu_grids, prep.grid, ms.domain)
+            for (i, var) in enumerate(vars)
+                @test gpu_nodes[i, :, :] ≈ scenario_nodes[i, :, :] rtol=1e-4 atol=1e-5
+            end
+        else
+            gpu_config = deepcopy(scenario_config)
+            gpu_config["inference"]["device"] = "gpu"
+            gpu_config["inference"]["output_dir"] = joinpath(tmp, "scenario_gpu")
+            gpu_file = joinpath(tmp, "scenario_gpu.toml")
+            open(gpu_file, "w") do io
+                TOML.print(io, gpu_config)
+            end
+            @test_throws ArgumentError inference_scenario(gpu_file)
+        end
+        @test_throws ArgumentError WflowRoutingGNN._validate_inwater_units("mm/day", nothing)
+        missing_input_config = deepcopy(scenario_config)
+        missing_input_config["inference"]["forcing"] = joinpath(tmp, "not_found.nc")
+        missing_input_file = joinpath(tmp, "missing_input.toml")
+        open(missing_input_file, "w") do io
+            TOML.print(io, missing_input_config)
+        end
+        @test_throws ArgumentError parse_scenario_config(missing_input_file)
+        invalid_config = deepcopy(scenario_config)
+        invalid_config["scenario"]["manning_factor"] = 0.0
+        invalid_file = joinpath(tmp, "invalid_scenario.toml")
+        open(invalid_file, "w") do io
+            TOML.print(io, invalid_config)
+        end
+        @test_throws ArgumentError parse_scenario_config(invalid_file)
+
         # --- Stage 4: analyze (from the NetCDFs; no model needed) ---
         dirs = (; output = out, plots = joinpath(run_dir, "plots"),
                   metrics = joinpath(run_dir, "metrics"), model = joinpath(run_dir, "model"))
-        res = analyze_run(prep, ms, ts; dirs, infer = inf)
+        # This fixture has gauges but no wflow_uparea for network outlet selection.
+        res = analyze_run(prep, ms, ts; dirs, infer = inf, outlet_gauge_var = "gauges_grdc")
         @test res.spatial_summary !== nothing
         @test res.river_q_perf !== nothing
         @test res.volume_budget === nothing          # no mass-balance layer
@@ -200,6 +540,10 @@ end
         @test any(f -> startswith(f, "downstream_timeseries_node") ||
                        f == "downstream_timeseries.csv", mfiles)
         @test any(f -> startswith(f, "downstream_timeseries_daterange"), mfiles)
+        @test any(f -> startswith(f, "outlet_timeseries_node") ||
+                       f == "outlet_timeseries.csv", mfiles)
+        @test any(f -> startswith(f, "outlet_timeseries_daterange_node") ||
+                       f == "outlet_timeseries_daterange.csv", mfiles)
         @test isfile(joinpath(out, "spatial_metrics.nc"))
         @test isfile(joinpath(dirs.plots, "validation.mp4"))
         @test isfile(joinpath(dirs.plots, "validation_daterange.mp4"))
@@ -211,14 +555,14 @@ end
 
         # Standalone analysis without timing info omits only the rollout duration.
         rm(joinpath(dirs.metrics, "metrics.toml"))
-        analyze_run(prep, ms, ts; dirs)
+        analyze_run(prep, ms, ts; dirs, outlet_gauge_var = "gauges_grdc")
         toml2 = TOML.parsefile(joinpath(dirs.metrics, "metrics.toml"))
         @test !haskey(toml2["run"], "val_rollout_duration_s")
         @test toml2["run"]["n_params"] == tr.n_params
 
         # Checkpoint-style call: no metrics.toml.
         rm(joinpath(dirs.metrics, "metrics.toml"))
-        analyze_run(prep, ms, ts; dirs, metrics_toml = false)
+        analyze_run(prep, ms, ts; dirs, metrics_toml = false, outlet_gauge_var = "gauges_grdc")
         @test !isfile(joinpath(dirs.metrics, "metrics.toml"))
 
         # Missing inference outputs.
@@ -311,7 +655,8 @@ end
         qi, hi = findfirst(==("river_q"), vars), findfirst(==("river_h"), vars)
 
         # No model supplied: the residual is still produced, layer diagnostics are not.
-        res = analyze_run(prep, ms, ts; dirs, infer = inf)
+        # This fixture requires gauge-based outlet selection.
+        res = analyze_run(prep, ms, ts; dirs, infer = inf, outlet_gauge_var = "gauges_grdc")
         @test res.mb_residual !== nothing
         @test res.mb_floor === nothing && res.mb_stiffness === nothing
         @test isfile(joinpath(dirs.metrics, "mb_residual.csv"))
@@ -339,7 +684,8 @@ end
 
         # With the MB model: the layer-free residual of the predicted fields agrees
         # with the layer-internal h_raw (pred_h − h_raw is the floor correction only).
-        res_m = analyze_run(prep, ms, ts; dirs, model = tr.model, infer = inf)
+        res_m = analyze_run(prep, ms, ts; dirs, model = tr.model, infer = inf,
+                            outlet_gauge_var = "gauges_grdc")
         @test res_m.mb_floor !== nothing && res_m.volume_budget !== nothing
         @test res_m.mb_residual.pred.rms ≈ res.mb_residual.pred.rms
         toml_m = TOML.parsefile(joinpath(dirs.metrics, "metrics.toml"))
@@ -371,7 +717,8 @@ end
         @test !WflowRoutingGNN.has_mass_balance(tr_none.model.mass_balance)
         @test rollout_mb_diagnostics(tr_none.model, prep.dataset.val, prep.static_arr) === nothing
         inf_n = infer_run(tr_none.model, prep, ms_none, ts; dirs = (; output = dirs.output))
-        res_n = analyze_run(prep, ms_none, ts; dirs, model = tr_none.model, infer = inf_n)
+        res_n = analyze_run(prep, ms_none, ts; dirs, model = tr_none.model, infer = inf_n,
+                            outlet_gauge_var = "gauges_grdc")
         @test res_n.mb_residual !== nothing && isfinite(res_n.mb_residual.pred.rms)
         @test res_n.mb_floor === nothing && res_n.mb_stiffness === nothing &&
               res_n.volume_budget === nothing
@@ -406,7 +753,8 @@ end
         inf  = infer_run(tr.model, prep, ms, ts; dirs = (; output = joinpath(run_dir, "output")))
         dirs = (; output = joinpath(run_dir, "output"), plots = joinpath(run_dir, "plots"),
                   metrics = joinpath(run_dir, "metrics"), model = joinpath(run_dir, "model"))
-        res = analyze_run(prep, ms, ts; dirs, model = tr.model, infer = inf)
+        res = analyze_run(prep, ms, ts; dirs, model = tr.model, infer = inf,
+                          outlet_gauge_var = "gauges_grdc")
         @test res.mb_residual !== nothing && isfinite(res.mb_residual.pred.rms)
         @test res.volume_budget === nothing && res.mb_stiffness === nothing
         csv = joinpath(dirs.metrics, "mb_backbone_contraction_by_node.csv")

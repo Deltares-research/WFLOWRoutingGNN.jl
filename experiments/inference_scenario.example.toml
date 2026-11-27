@@ -1,0 +1,20 @@
+[inference]
+run_dir = "/models/trained-run"
+staticmaps = "/data/staticmaps.nc"
+forcing = "/data/forcing.nc"
+output_dir = "/output/scenario"
+start = "2025-01-15T00:00:00"
+end = "2025-01-31T00:00:00"
+device = "cpu"
+spinup_days = 14
+# Required only when the forcing NetCDF has no units attribute.
+# forcing_units = "m^3 s^-1"
+# schema = "v1"
+
+[scenario]
+lon_min = 14.0
+lon_max = 16.0
+lat_min = 45.0
+lat_max = 47.0
+manning_factor = 1.2
+application = "during_spinup"

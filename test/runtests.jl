@@ -2,6 +2,7 @@ using Test
 using WflowRoutingGNN
 
 @testset "Tests for WflowRoutingGNN" begin
+    include("test_container_config.jl")
     include("test_preprocess.jl")
     include("test_gnn.jl")
     include("test_mb_hybrid.jl")
