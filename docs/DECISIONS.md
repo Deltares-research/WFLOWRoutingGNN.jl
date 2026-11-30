@@ -6,6 +6,75 @@ note that holds the full reasoning. Newest at the top.
 ---
 
 
+# PROPOSED 30-11-2026
+
+## Inference container: config-only launch from a fixed workspace layout
+
+**What.** The inference container runs with one workspace mount and one
+scenario config: `docker run [--gpus all] -v "<ws>:/work" <image>
+/work/scenarios/<name>.toml`. The workspace has a fixed layout: `model/` (exported
+trained artifact), `input/staticmaps.nc`, `input/forcing.nc`,
+`scenarios/*.toml`, `output/<name>/`. Config paths default to this layout (a
+scenario config then only holds window, device, spin-up and `[scenario]`);
+explicit paths are allowed but must stay inside `/work`. One scenario per
+config/run. A new export step on the training machine writes the self-contained
+`model/` bundle plus `input/staticmaps.nc`: exactly the files inference loads,
+nothing more (no train/val/test splits, checkpoints, plots or metrics). The
+export stores the training grid's lon/lat in the artifact so the grid-coordinate
+check also runs on machines without the original training files.
+
+**Why.** Target use includes machines without the repository and without any
+training; data must be copied there anyway, so a convention beats a host-side
+launcher: no host tooling, identical command on Windows/Linux/HPC, and the
+shared `model/`/`input/` avoid copying large forcing per scenario. Chosen over a
+per-path mount list (option A/B) by the user, 30-11-2026.
+
+**Limits.** The workspace mount is read-write (inference never writes inputs;
+provenance records input checksums). Fixed file names unless overridden.
+The export also copies the training Wflow output **verbatim** as
+`input/forcing.nc` (full file, all variables, full time span), added 30-11-2026
+at the user's request, so one export serves all scenarios and windows; time
+selection stays in the inference routine. User-supplied forcing for other
+periods remains possible. The scenario never modifies forcing: it changes only the
+static Manning feature, and lateral inflow is treated as independent of river
+roughness (routing-only scenario).
+The exported bundle is versioned (prep schema + export version) and rejected
+clearly when incompatible.
+
+---
+
+
+# PROPOSED 27-11-2026
+
+## Code cleanup & reuse (refactor only)
+
+**What.** Consolidate duplicated logic found in a repo-wide review: shared
+normalization/denormalization helpers (currently re-implemented in inference,
+rollout and analysis), one prep/run loader with an optional no-splits mode,
+shared river-node mapping and axis-alignment code between preprocessing and
+inference, a memory-safe streaming reader for preprocessing, a common rollout
+core, shared mass-balance builder setup, shared series metrics (NSE/RMSE/KGE),
+and script helpers — domain logic used by the pipeline or by ≥2 scripts moves to
+`src`; CLI/timing/binning/plot helpers go to `scripts/lib`; finished one-off
+analyses are archived rather than refactored. Details: TODO.md "Code cleanup &
+reuse".
+
+**Why.** The same physical↔normalized conversion exists in at least three
+places and inference's Manning inverse silently relies on Manning being plain
+z-scored; drift between copies is a correctness risk, not just style.
+Preprocessing still reads full output rasters, the pattern that caused the
+container OOM. Scripts re-implement src functions (`load_regrid_times`,
+`kge_metrics`, channel area) and some copies hardcode NetCDF names instead of
+the schema.
+
+**Constraints.** No change to numerics, normalization, defaults or output
+formats; verified by unchanged tests plus bit-identical rollout/inference
+outputs on the test fixture. Public names used by scripts/tests keep working.
+No dead code was confirmed, so nothing is deleted on that basis.
+
+---
+
+
 # DECIDED 27-11-2026 — ABANDONED: sysimage compile-latency optimization
 
 The PROPOSED 27-11-2026 entry below (move first-call compilation into the

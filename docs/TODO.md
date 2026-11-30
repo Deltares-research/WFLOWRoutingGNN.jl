@@ -93,6 +93,282 @@ the first model call; the sysimage changes are reverted. Nothing to pick up.
 
 ---
 
+# Inference container — config-only launch from a workspace layout (PROPOSED 30-11-2026)
+
+See DECISIONS.md, 30-11-2026. Goal: on a machine without the repo or training,
+run `docker run --rm [--gpus all] -v "<ws>:/work" wflow-routing-gnn-infer:1.12.6
+/work/scenarios/<name>.toml` with nothing else. Workspace layout:
+
+```text
+<ws>/
+  model/                        exported trained run (export step below)
+    prep/preprocessed.jld2
+    model/model.jld2
+    model/model_settings.toml
+    (schema TOML only if the run used a custom, non-preset schema)
+    export.toml                 export metadata
+  input/
+    staticmaps.nc               exported with the model
+    forcing.nc                  exported: verbatim copy of the training Wflow output
+                                (full file); may be replaced by user-supplied forcing
+  scenarios/<name>.toml
+  output/<name>/                created per run
+```
+
+- [x] **Export command.** Add `export_inference_bundle(run_dir, dest)` plus a
+      launcher `scripts/export_inference_bundle.jl <run_dir> <ws>` that writes
+      `<ws>/model/` and `<ws>/input/staticmaps.nc`. Copy **only** files the
+      inference path actually loads (determine by reading `inference_scenario` /
+      `load_model` / `load_schema`; do not copy `output/data/{train,val,test}.jld2`,
+      checkpoints, metrics, plots, logs). Copy the training staticmaps from
+      `prep.staticmaps_file`; fail clearly if it is missing. Copy a custom schema
+      TOML only when `prep.wflow_schema` is not a preset, and make the bundle
+      refer to it by relative path. Refuse to overwrite an existing non-empty
+      `model/` unless `--force`.
+      *Implemented 30-11-2026 (`src/export.jl`, `scripts/export_inference_bundle.jl`;
+      extra `--staticmaps`/`--output-file` overrides for runs trained on another
+      machine; custom schema → `model/schema.toml`, referenced from `export.toml`).
+      Tests in `test/test_pipeline.jl` pass (user-run 30-11-2026).*
+- [x] **Export forcing (verbatim).** Copy the training Wflow output
+      (`prep.output_file`) unchanged to `<ws>/input/forcing.nc` — the full file,
+      all variables and the full time span — so one export serves every
+      scenario; time-window selection stays in the inference routine. Use a
+      streamed file copy (Sava source is ~12 GB); fail clearly if the source is
+      missing. `--no-forcing` skips it for users who supply their own forcing.
+      Record source path, size and checksum in `export.toml` (log progress while
+      hashing). Test: the exported file is byte-identical to the source.
+      *Implemented 30-11-2026; byte-identity test passes.*
+      *Fixed 30-11-2026: `Base.cp` (libuv `sendfile`) failed on the ~12.4 GB Sava file on
+      Windows; now a chunked copy+SHA-256 in one pass via `<dst>.partial`. Verified: Sava
+      export 30-11-2026 copied all files with sizes equal to the sources (forcing
+      12 435 203 330 B); tests pass.*
+- [x] **Store training grid coordinates.** Make the exported artifact carry the
+      training lon/lat vectors (and grid size), e.g. in `export.toml` or an extra
+      field, so `_scenario_grid` always compares input coordinates against the
+      training grid instead of skipping the check when the original staticmaps
+      path is absent. Keep reading older run directories (fall back to current
+      behaviour with the existing warning/provenance flag).
+      *Implemented 30-11-2026: `[training_grid]` (lon, lat, nrows, ncols) in
+      `export.toml`; `preprocessed.jld2` stays byte-identical. Test passes; container
+      run from the exported Sava workspace recorded
+      `training_grid_coordinates_checked = true` (user-run 30-11-2026).*
+- [x] **Export metadata/versioning.** `export.toml`: export format version,
+      `PREP_SCHEMA_VERSION`, package version/commit if available, source run dir,
+      export time, SHA-256 of every exported file. The runner rejects an
+      unsupported export version with a clear message.
+      *Implemented 30-11-2026 (`INFERENCE_EXPORT_VERSION = 1`; `SHA` stdlib added
+      to Project.toml, Manifest resolved). Tests pass. Note: `git_commit` records
+      HEAD only, not uncommitted changes.*
+- [ ] **Layout defaults in the scenario config.** When omitted: `run_dir =
+      "/work/model"`, `staticmaps = "/work/input/staticmaps.nc"`, `forcing =
+      "/work/input/forcing.nc"`, `output_dir = "/work/output/<config file stem>"`.
+      Explicit paths stay allowed; relative paths resolve against the workspace
+      root (`/work`) — **document the change** from config-relative resolution, or
+      keep config-relative and adjust defaults consistently; pick one rule and
+      test it. Reject resolved paths outside the workspace root with a clear
+      error. The workspace root defaults to `/work`, overridable for local
+      (non-container) runs via an env var or config key.
+- [ ] **One scenario per config.** Keep single `[scenario]`; reject unknown keys
+      / extra scenario tables with a clear error.
+- [ ] **Output safety.** Fail if `output/<name>/` already contains
+      `scenario_pred.nc` unless `overwrite = true` in the config.
+- [ ] **Errors and provenance.** Missing layout entries produce an error that
+      prints the expected layout. Provenance additionally records workspace root,
+      the scenario config contents/path, SHA-256 of model files (from
+      `export.toml`), staticmaps and forcing (hashing the large forcing may be slow —
+      log progress or allow `hash_forcing = false`).
+- [ ] **Docs & example.** Update `docs/INFERENCE_SCENARIO.md` and
+      `experiments/inference_scenario.example.toml` to the workspace layout as
+      the primary usage (export → copy workspace → `docker run`), keep the
+      multi-mount form only as an advanced note. Show the minimal scenario TOML.
+- [ ] **Tests.** (1) Export the test-fixture trained run to a temp workspace and
+      assert the exact file list (nothing extra, nothing missing). (2) Run
+      `inference_scenario` from the exported workspace with workspace root set to
+      the temp dir and compare outputs with a run from the original run directory
+      (identical). (3) Minimal config with only window/device/spin-up/scenario
+      works. (4) Errors: missing `model/`, missing `input/forcing.nc`, path outside
+      workspace, export-version mismatch, existing output without overwrite.
+      (5) Training-grid coordinate check runs (provenance flag true) from an
+      exported bundle without the original staticmaps path.
+- [ ] **Container smoke test (user-run).** Export the Sava run
+      (`experiments/sava_v081_e25_fulldomain_kmin002/..._hps01_s01`), including
+      the full forcing file, to a fresh workspace outside the repo and run CPU
+      and GPU with only the workspace mount, for at least two scenario configs
+      with different windows against the same export. Report exported size and
+      file list.
+- Touch: `src/inference.jl`, `src/pipeline.jl` (export/load helpers),
+  `scripts/export_inference_bundle.jl` (new), `docs/INFERENCE_SCENARIO.md`,
+  `experiments/inference_scenario.example.toml`, `test/test_pipeline.jl`.
+  No change to model numerics; the image itself (Dockerfile) should need no
+  change beyond documentation.
+
+---
+
+# Code cleanup & reuse (PROPOSED 27-11-2026)
+
+See DECISIONS.md, 27-11-2026 "Code cleanup & reuse". Refactor only — **no change
+to model numerics, normalization, defaults or output formats.** Guardrails for
+every item: existing tests pass unchanged (`julia --project=. test\runtests.jl`);
+a fixed CPU rollout, `infer_run` output and `inference_scenario` output on the
+test fixture are bit-identical before/after (compare saved arrays/NetCDF);
+public names keep working (add the new name, keep the old as an alias where
+scripts/tests use it). Land items as separate small commits in the order below.
+
+## C1. Shared normalization helpers (highest value)
+
+- [ ] Add in `src/preprocess.jl` (next to the normalization code):
+      `norm_stat_vec(x, n)` (scalar or per-node → `Vector{Float32}`, length and
+      finiteness checked), `to_normalized(prep_or_stats, postscale, name, x)` =
+      `(x ./ postscale .- μ) ./ σ` and `to_physical(..., name, z)` =
+      `(z .* σ .+ μ) .* postscale` (postscale optional), for node-major
+      matrices/3-D arrays.
+- [ ] Replace the copies: `_scenario_norm_vec`, `_scenario_state0`,
+      `_scenario_forcing_norm`, `_scenario_physical_states` (`src/inference.jl`);
+      `stat_vec` + denormalization in `evaluate_trajectory` and the other
+      state→physical conversions in `src/rollout.jl` (~L306–317, 438–439,
+      510–512, 647–654); `src/analysis.jl` ~L420. Keep inference's explicit
+      validation errors (positive σ/postscale) in the helper or at the call site.
+- [ ] Add a static-feature inverse (or explicit assertion) used by
+      `_scenario_static` so recovering physical `river_manning_n` fails loudly if
+      `STATIC_TRANSFORMS` ever gains a Manning transform (today it relies on
+      Manning being plain z-score, `src/preprocess.jl` ~L322–329).
+- Test: one round-trip test (`to_physical(to_normalized(x)) ≈ x`, scalar and
+  per-node stats).
+
+## C2. Prep / run loading
+
+- [ ] `load_prep(run_dir; load_splits = true)`: when `false`, skip the
+      `train/val/test.jld2` files (empty splits) and validate required fields as
+      `_load_scenario_prep` does now. Delete `_load_scenario_prep` and use this.
+- [ ] Rename `_run_dirs` to a public, exported `run_dirs` (keep `_run_dirs` as
+      alias); 26 scripts call `W._run_dirs`.
+- [ ] Add `load_trained_run(run_dir; load_splits = true) -> (; prep, ms, ts, model)`
+      wrapping settings + `load_prep` + `load_model`; use it in the six profiling
+      / benchmark scripts that repeat this sequence (`benchmark_inference_vs_train`,
+      `benchmark_rollout`, `decomp_forward`, `diag_overhead`, `profile_forward`,
+      `typecheck_forward`) and in `inference_scenario`.
+- [ ] Add `split_output_path(run_dir, split; kind = "pred")` resolving
+      `output/<split>_<kind>.nc` with the legacy `<run_dir>/<split>_<kind>.nc`
+      fallback.
+
+## C3. Grid / node mapping / axis alignment
+
+- [ ] Extract `river_nodes(staticmaps_file, domain, schema) -> (; node_ids, rows,
+      cols, nrows, ncols, edge_src, edge_tgt)` from `build_wflow_graph` steps 2–3;
+      use it in `build_wflow_graph` and `_scenario_grid` (inference keeps its
+      comparison against the saved mapping/topology).
+- [ ] Extract `grid_lonlat(staticmaps_file, schema)`; use in `_scenario_grid`
+      and `write_regrid_to_netcdf`.
+- [ ] Unify axis-alignment logic: make inference's tagged-axis matcher
+      (`_axis_tag`, `_same_axis`) the shared implementation and have
+      `check_and_correct_grid_alignment` use it. **Check** that the stricter
+      tolerance (rtol 1e-6/atol 1e-8 vs current rtol 1e-5 on sorted coords) still
+      accepts all existing training datasets (test fixture + `models/sava_v081`);
+      if not, keep the old tolerance for preprocessing and document why.
+
+## C4. Memory-safe preprocessing reads
+
+- [ ] `build_wflow_graph`/`extract_timeseries` reads each output variable whole
+      (`out_ds[name][:, :, :]`), the pattern that OOM-killed the container on the
+      12 GB Sava `output.nc`. Reuse the streaming, river-bounding-box slab reader
+      from `_read_scenario_forcing` (factor it into a shared reader) so
+      preprocessing memory scales with river nodes × time, not the full raster.
+      Verify identical `preprocessed.jld2` contents on the test fixture.
+
+## C5. Rollout core
+
+- [ ] Factor the shared parts of `rollout` and `rollout_ensemble`
+      (`src/rollout.jl` ~L28–99, 137–228): device transfer, warm-up, GPU sync,
+      per-step `time_ns` timing and summary log, CPU return. Keep their distinct
+      state/forcing layouts.
+- [ ] Add `flatten_windows(split)` and use it in `evaluate_trajectory`, the
+      fixed-horizon evaluation, rollout diagnostics and the four scripts defining
+      `_flatten`.
+- [ ] Optional: simplify the two `application` branches of `inference_scenario`
+      into one "roll segments with given static features" helper.
+
+## C6. Mass-balance builders
+
+- [ ] Extract the common setup of `build_massbalance` and
+      `build_muskingum_continuity` (`src/massbalance.jl` ~L197–228, 837–880):
+      stats broadcasting, inflow-postscale choice, q/h/inwater constants and
+      routing adjacency from `src_edges`/`tgt_edges`. Formulation-specific
+      operators stay separate. Bit-identical model outputs required.
+- [ ] Update the stale interface comment (`src/massbalance.jl` ~L16–22) to list
+      `MuskingumContinuityHybrid`.
+
+## C7. Shared metrics
+
+- [ ] Add `nse(pred, truth)` and `rmse(pred, truth)` next to `kge_metrics`
+      (`src/postprocess.jl`), with explicit NaN / zero-variance behaviour matching
+      the current src implementations. Use them in `src/attribution.jl` ~L275–286
+      and `spatial_error_metrics` where the semantics match.
+- [ ] Replace script copies: `_nse` (`skill_vs_rollout_time`,
+      `test_vs_val_summary`), `_rmse`/`_rmse_nse`, and `_kge` (3 copies:
+      `representative_node_hydrographs`, `skill_vs_time_qh`,
+      `subcatch_size_rmse_nse`) with the src functions / `kge_metrics`. If a copy
+      differs semantically (e.g. NaN filtering), note it and keep behaviour.
+
+## C8. Scripts: use src, share script-only helpers
+
+- [ ] Replace the 4 time-axis loaders (`_times` in `mass_balance_figure`,
+      `_timeaxis` in `peak_timing_analysis`, `_rollout_times` in
+      `skill_vs_rollout_time`, `_load_times` in
+      `subcatch_size_composition_regimes`) with
+      `load_regrid_times(split_output_path(...))`.
+- [ ] Replace the 3 channel-area helpers (`_channel_area`, `_wl`, `_wl_and_river`
+      in `mass_balance_figure`, `strict_mass_balance`, `mb_necessity_demo`) with
+      `prep.postscale["river_q"] ./ prep.postscale["river_h"]` (as in
+      `src/analysis.jl` ~L433) or a small src helper. These copies hardcode NetCDF
+      names instead of the schema — verify the values agree before switching.
+- [ ] Create `scripts/lib/analysis_common.jl` for the `subcatch_*` family:
+      `_med` (5 copies), `_logedges` (4), `_binindex` (4), `_vardesc` (3),
+      `_regime_labels` / `_scores` / `_regime_scores` (2 near-identical copies —
+      reconcile the 8 differing lines deliberately).
+- [ ] Create `scripts/lib/bench_common.jl` for benchmark/profiling scripts:
+      `parse_args`, `timeit` (3 signatures → one), `_round6`,
+      `_load_toml_or_empty`. Evaluate merging `benchmark_rollout.jl` into
+      `benchmark_inference_vs_train.jl`.
+- [ ] Optional: a shared script preamble (`Pkg.activate`, CairoMakie setup)
+      included by scripts.
+- [ ] Check overlap of `up_sum` (`strict_mass_balance`) and `upstream_topology`
+      (`subcatch_error_vs_topology`) with network helpers in `src/attribution.jl`;
+      reuse src where equivalent.
+
+## C9. Long functions (readability; lower priority)
+
+- [ ] Split by I/O / computation / orchestration, no behaviour change:
+      `build_wflow_graph` (`src/preprocess.jl` ~L477–700), `train_model!`
+      (`src/training.jl` ~L660–1047), `autotune` (`src/tune.jl` ~L542–731),
+      `hpar_search` (`src/hparsearch.jl` ~L470–572), `_rollout_mb_diagnostics`
+      (`src/rollout.jl` ~L604–680).
+- [ ] Consolidate GPU memory/status helpers (`src/pipeline.jl` ~L283–291,
+      `src/tune.jl` ~L102–118, `src/hparsearch.jl` ~L393–400) into one utility;
+      keep the OOM policy in `tune.jl`.
+
+## C10. Housekeeping
+
+- [ ] Mark compatibility surfaces explicitly as legacy in docstrings/docs (no
+      removal): `MassBalanceLayer` alias, `mb_inwater_unscale`, the `run.jl`
+      wrappers around the 4-stage pipeline, the unused `lr_steps` config key.
+- [ ] Move or ignore committed benchmark outputs in `scripts/`
+      (`benchmark_batched_agg.png`, `benchmark_message_passing.png`,
+      `benchmark_scaling.png`) — e.g. to `docs/figures/` if referenced, else delete
+      and add to `.gitignore`.
+- [ ] Add the root-level scratch outputs to `.gitignore` (`*_out.txt`,
+      `_out_test_pipeline.txt`, `regen_mb.log`, `slurm-*.out` already partly
+      covered).
+- [ ] Researcher/user decision first: list analysis scripts whose results are
+      already recorded in `docs/EXPERIMENTS.md` and are no longer run; archive
+      those (e.g. `scripts/archive/`) instead of refactoring them under C7/C8.
+- Touch: `src/preprocess.jl`, `src/pipeline.jl`, `src/inference.jl`,
+  `src/rollout.jl`, `src/massbalance.jl`, `src/postprocess.jl`,
+  `src/attribution.jl`, `src/analysis.jl`, `src/training.jl`, `src/tune.jl`,
+  `src/hparsearch.jl`, `src/WflowRoutingGNN.jl` (exports), `scripts/`,
+  `scripts/lib/` (new), tests for new helpers, `.gitignore`.
+
+---
+
 # Code restructuring — 4-stage pipeline + mass-balance separation
 
 **DONE (shipped 2026-10-21).** The restructure landed as R1–R7 + the performance

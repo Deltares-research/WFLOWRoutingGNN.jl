@@ -134,7 +134,16 @@ _axis_tag(name, attrs) = begin
     end
 end
 
-function _scenario_grid(staticmaps_file::AbstractString, schema::WflowSchema, prep::PrepBundle)
+"""
+    _scenario_grid(staticmaps_file, schema, prep; training_grid = nothing)
+
+Validate the input grid against the trained mapping/topology and return its
+coordinates. Input lon/lat are compared with `training_grid` (`(; lon, lat)` stored
+by [`export_inference_bundle`](@ref)) when given, else with `prep.staticmaps_file`
+when that file still exists; `training_grid_checked` records whether either ran.
+"""
+function _scenario_grid(staticmaps_file::AbstractString, schema::WflowSchema, prep::PrepBundle;
+                        training_grid = nothing)
     raw_src, raw_tgt = ldd_to_graph(String(staticmaps_file), prep.domain, schema)
     info = NCDataset(staticmaps_file, "r") do ds
         haskey(ds, schema.ldd_var) ||
@@ -188,7 +197,13 @@ function _scenario_grid(staticmaps_file::AbstractString, schema::WflowSchema, pr
     tgt = [id_to_idx[x] for x in raw_tgt]
     src == prep.edge_src && tgt == prep.edge_tgt ||
         throw(ArgumentError("input LDD topology differs from the topology saved with the trained model"))
-    if !isempty(prep.staticmaps_file) && isfile(prep.staticmaps_file)
+    if !isnothing(training_grid)
+        length(training_grid.lon) == info.nrows && length(training_grid.lat) == info.ncols &&
+        isapprox(info.lon, training_grid.lon; rtol = 1e-6, atol = 1e-8) &&
+        isapprox(info.lat, training_grid.lat; rtol = 1e-6, atol = 1e-8) ||
+            throw(ArgumentError("input grid longitude/latitude coordinates differ from the training grid stored in the exported bundle"))
+        info = merge(info, (training_grid_checked = true,))
+    elseif !isempty(prep.staticmaps_file) && isfile(prep.staticmaps_file)
         if abspath(prep.staticmaps_file) != abspath(staticmaps_file)
             ref_lon, ref_lat = NCDataset(prep.staticmaps_file, "r") do ds
                 ref_dims = dimnames(ds[schema.ldd_var])
@@ -471,6 +486,7 @@ This operation loads no training/validation split data and never starts a
 baseline run.
 """
 function inference_scenario(config::NamedTuple)
+    export_meta = _load_export_metadata(config.run_dir)
     @info "Loading saved scenario preprocessing artifacts" run_dir=config.run_dir
     prep = _load_scenario_prep(config.run_dir)
     prep.domain == "river" ||
@@ -482,7 +498,9 @@ function inference_scenario(config::NamedTuple)
     ms = load_model_settings(settings_file)
     ms.domain == prep.domain ||
         throw(ArgumentError("model settings domain $(repr(ms.domain)) does not match saved preprocessing domain $(repr(prep.domain))"))
-    schema_name = isnothing(config.schema) ? prep.wflow_schema : config.schema
+    schema_name = !isnothing(config.schema) ? config.schema :
+                  !isnothing(export_meta) && !isnothing(export_meta.schema_file) ?
+                  export_meta.schema_file : prep.wflow_schema
     schema = load_schema(String(schema_name))
     logical_names(schema.state_vars) == DOMAIN_VARS[prep.domain]["state"] ||
         throw(ArgumentError("selected Wflow schema state variables do not match the trained model"))
@@ -491,7 +509,9 @@ function inference_scenario(config::NamedTuple)
     logical_names(schema.static_vars) == DOMAIN_VARS[prep.domain]["static"] ||
         throw(ArgumentError("selected Wflow schema static variables do not match the trained model"))
 
-    grid_info = _scenario_grid(config.staticmaps, schema, prep)
+    grid_info = _scenario_grid(config.staticmaps, schema, prep;
+                               training_grid = isnothing(export_meta) ? nothing :
+                                               export_meta.training_grid)
     forcing = _read_scenario_forcing(config.forcing, schema, prep, grid_info,
                                      config.declared_units, config)
     time_axis = forcing.time_axis

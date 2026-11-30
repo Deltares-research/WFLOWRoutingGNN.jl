@@ -158,6 +158,20 @@ end
     end
 end
 
+@testset "_copy_with_sha256 streams in chunks" begin
+    mktempdir() do tmp
+        bytes = rand(UInt8, 10_237)
+        src, dst = joinpath(tmp, "src.bin"), joinpath(tmp, "dst.bin")
+        write(src, bytes)
+        write(dst * ".partial", "stale")  # leftover from an interrupted run
+        nbytes, sha = WflowRoutingGNN._copy_with_sha256(src, dst; chunk = 1000)
+        @test nbytes == length(bytes)
+        @test sha == bytes2hex(WflowRoutingGNN.SHA.sha256(bytes))
+        @test read(dst) == bytes
+        @test !ispath(dst * ".partial")
+    end
+end
+
 @testset "infer_run / analyze_run stages" begin
     mktempdir() do tmp
         @testset "scenario forcing window and dimension order" begin
@@ -523,6 +537,137 @@ end
             TOML.print(io, invalid_config)
         end
         @test_throws ArgumentError parse_scenario_config(invalid_file)
+
+        # --- Export of the trained run to a self-contained inference workspace ---
+        function write_config(name, cfg)
+            path = joinpath(tmp, name)
+            open(io -> TOML.print(io, cfg), path, "w")
+            return path
+        end
+        list_files(dir) = sort([replace(relpath(joinpath(root, f), dir), '\\' => '/')
+                                for (root, _, fs) in walkdir(dir) for f in fs])
+        ws = joinpath(tmp, "ws")
+        export_file = export_inference_bundle(run_dir, ws)
+        @test export_file == joinpath(ws, "model", "export.toml")
+        sources = Dict(
+            "model/prep/preprocessed.jld2" => joinpath(run_dir, "prep", "preprocessed.jld2"),
+            "model/model/model.jld2" => joinpath(run_dir, "model", "model.jld2"),
+            "model/model/model_settings.toml" => joinpath(run_dir, "model", "model_settings.toml"),
+            "input/staticmaps.nc" => prep.staticmaps_file,
+            "input/forcing.nc" => prep.output_file)
+        @test list_files(ws) == sort([collect(keys(sources)); "model/export.toml"])
+        meta = TOML.parsefile(export_file)
+        @test meta["export_version"] == INFERENCE_EXPORT_VERSION
+        @test meta["prep_schema_version"] == PREP_SCHEMA_VERSION
+        @test meta["source_run_dir"] == normpath(abspath(run_dir))
+        @test !haskey(meta, "schema_file")
+        @test Set(f["path"] for f in meta["files"]) == Set(keys(sources))
+        for f in meta["files"]
+            dst = joinpath(ws, f["path"])
+            @test read(dst) == read(sources[f["path"]])
+            @test f["size"] == filesize(dst)
+            @test f["sha256"] == bytes2hex(open(WflowRoutingGNN.SHA.sha256, dst))
+            @test !isfile(dst * ".partial")
+        end
+        @test meta["training_grid"]["nrows"] == prep.grid.nrows
+        @test meta["training_grid"]["ncols"] == prep.grid.ncols
+        @test Float64.(meta["training_grid"]["lon"]) == Float64.(lon)
+        @test Float64.(meta["training_grid"]["lat"]) == Float64.(lat)
+
+        # Inference from the exported workspace equals inference from the run.
+        inwater_has_units = NCDataset(prep.output_file, "r") do out_ds
+            haskey(out_ds["river_inwater"].attrib, "units")
+        end
+        orig_config = deepcopy(scenario_config)
+        orig_config["inference"]["staticmaps"] = prep.staticmaps_file
+        orig_config["inference"]["forcing"] = prep.output_file
+        orig_config["inference"]["output_dir"] = joinpath(tmp, "scenario_orig")
+        inwater_has_units && delete!(orig_config["inference"], "forcing_units")
+        ws_config = deepcopy(orig_config)
+        ws_config["inference"]["run_dir"] = joinpath(ws, "model")
+        ws_config["inference"]["staticmaps"] = joinpath(ws, "input", "staticmaps.nc")
+        ws_config["inference"]["forcing"] = joinpath(ws, "input", "forcing.nc")
+        ws_config["inference"]["output_dir"] = joinpath(ws, "output", "scenario")
+        orig_result = inference_scenario(write_config("scenario_orig.toml", orig_config))
+        ws_result = inference_scenario(write_config("scenario_ws.toml", ws_config))
+        orig_out = load_regrid_nc(orig_result.output_file, vars)
+        ws_out = load_regrid_nc(ws_result.output_file, vars)
+        for var in vars
+            @test isequal(ws_out[var], orig_out[var])
+        end
+        @test load_regrid_times(ws_result.output_file) == load_regrid_times(orig_result.output_file)
+        @test TOML.parsefile(ws_result.provenance_file)["training_grid_coordinates_checked"] == true
+
+        # Refuses a non-empty model/ without force; force never deletes other files.
+        @test_throws ArgumentError export_inference_bundle(run_dir, ws)
+        @test_throws ArgumentError export_inference_bundle(run_dir, joinpath(run_dir, "ws"))
+        keep = joinpath(ws, "scenarios", "keep.toml")
+        mkpath(dirname(keep))
+        write(keep, "x = 1\n")
+        export_inference_bundle(run_dir, ws; force = true)
+        @test read(keep, String) == "x = 1\n"
+        @test isfile(joinpath(ws, "output", "scenario", "scenario_pred.nc"))
+        @test read(joinpath(ws, "model", "prep", "preprocessed.jld2")) ==
+              read(sources["model/prep/preprocessed.jld2"])
+
+        # Unsupported export version is rejected by inference.
+        mkpath(joinpath(tmp, "ws_bad"))
+        cp(joinpath(ws, "model"), joinpath(tmp, "ws_bad", "model"))
+        bad_meta = TOML.parsefile(joinpath(tmp, "ws_bad", "model", "export.toml"))
+        bad_meta["export_version"] = INFERENCE_EXPORT_VERSION + 1
+        open(io -> TOML.print(io, bad_meta), joinpath(tmp, "ws_bad", "model", "export.toml"), "w")
+        bad_config = deepcopy(ws_config)
+        bad_config["inference"]["run_dir"] = joinpath(tmp, "ws_bad", "model")
+        bad_config["inference"]["output_dir"] = joinpath(tmp, "scenario_bad")
+        @test_throws ArgumentError inference_scenario(write_config("scenario_bad.toml", bad_config))
+
+        # A run whose recorded training files later disappear: the export still
+        # checks the training grid coordinates, the plain run cannot.
+        moved = joinpath(tmp, "moved_sources")
+        mkpath(moved)
+        moved_static = joinpath(moved, "staticmaps.nc")
+        moved_output = joinpath(moved, "output.nc")
+        cp(prep.staticmaps_file, moved_static)
+        cp(prep.output_file, moved_output)
+        run_copy = joinpath(tmp, "run_copy")
+        for rel in ("prep/preprocessed.jld2", "model/model.jld2", "model/model_settings.toml")
+            mkpath(dirname(joinpath(run_copy, rel)))
+            cp(joinpath(run_dir, rel), joinpath(run_copy, rel))
+        end
+        prep_copy = joinpath(run_copy, "prep", "preprocessed.jld2")
+        prep_dict = JLD2.load(prep_copy)
+        prep_dict["staticmaps_file"] = moved_static
+        prep_dict["output_file"] = moved_output
+        rm(prep_copy)
+        jldopen(prep_copy, "w") do f
+            for (k, v) in prep_dict
+                f[k] = v
+            end
+        end
+        ws2 = joinpath(tmp, "ws2")
+        export_inference_bundle(run_copy, ws2; forcing = false)
+        @test list_files(ws2) == sort(["input/staticmaps.nc", "model/export.toml",
+                                       "model/model/model.jld2", "model/model/model_settings.toml",
+                                       "model/prep/preprocessed.jld2"])
+        @test !haskey(TOML.parsefile(joinpath(ws2, "model", "export.toml")), "source_forcing")
+        rm(moved_output)
+        @test_throws ArgumentError export_inference_bundle(run_copy, joinpath(tmp, "ws3"))
+        @test !ispath(joinpath(tmp, "ws3"))
+        rm(moved_static)
+        @test_throws ArgumentError export_inference_bundle(run_copy, joinpath(tmp, "ws4"); forcing = false)
+        @test !ispath(joinpath(tmp, "ws4"))
+        moved_config = deepcopy(scenario_config)
+        moved_config["inference"]["run_dir"] = joinpath(ws2, "model")
+        moved_config["inference"]["staticmaps"] = joinpath(ws2, "input", "staticmaps.nc")
+        moved_config["inference"]["output_dir"] = joinpath(tmp, "scenario_moved_ws")
+        moved_result = inference_scenario(write_config("scenario_moved_ws.toml", moved_config))
+        @test TOML.parsefile(moved_result.provenance_file)["training_grid_coordinates_checked"] == true
+        moved_config["inference"]["run_dir"] = run_copy
+        moved_config["inference"]["output_dir"] = joinpath(tmp, "scenario_moved_run")
+        plain_result = inference_scenario(write_config("scenario_moved_run.toml", moved_config))
+        @test TOML.parsefile(plain_result.provenance_file)["training_grid_coordinates_checked"] == false
+        @test isequal(load_regrid_nc(moved_result.output_file, vars),
+                      load_regrid_nc(plain_result.output_file, vars))
 
         # --- Stage 4: analyze (from the NetCDFs; no model needed) ---
         dirs = (; output = out, plots = joinpath(run_dir, "plots"),

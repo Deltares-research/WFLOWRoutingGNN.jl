@@ -83,6 +83,40 @@ For an explicitly requested GPU, the runner checks `CUDA.functional()` and
 fails with an actionable error if CUDA is unavailable; it never silently
 switches to CPU. CPU is the default.
 
+## Exporting a trained run
+
+```powershell
+julia --project=. scripts/export_inference_bundle.jl <run_dir> <workspace> [--force] [--no-forcing] [--staticmaps=<path>] [--output-file=<path>]
+```
+
+(or `export_inference_bundle(run_dir, ws; force, forcing)` from Julia) copies
+exactly the files inference reads, byte for byte:
+
+- `<ws>/model/prep/preprocessed.jld2`, `<ws>/model/model/model.jld2`,
+  `<ws>/model/model/model_settings.toml`;
+- `<ws>/model/schema.toml`, only when the run used a custom (non-preset) schema
+  file; inference picks it up via `export.toml` unless `schema` is set;
+- `<ws>/input/staticmaps.nc`, the training staticmaps;
+- `<ws>/input/forcing.nc`, a verbatim streamed copy of the full training Wflow
+  output (all variables and timesteps; skipped with `--no-forcing`).
+
+Split datasets (`output/data/`), checkpoints, metrics, plots and logs are not
+copied, and the source run is not modified. Sources default to the paths
+recorded in the preprocessing artifact; `--staticmaps`/`--output-file` override
+them when the run was trained elsewhere. A missing source is an error. The
+export refuses a non-empty `<ws>/model` or existing input files unless
+`--force`, which overwrites only the exported files.
+
+`<ws>/model/export.toml` records the export format version
+(`INFERENCE_EXPORT_VERSION`), `PREP_SCHEMA_VERSION`, package version and git
+commit (when available), source paths, UTC export time, every exported file
+(path relative to `<ws>`, size, SHA-256) and the training grid
+(`[training_grid]` lon/lat vectors and size). Point `run_dir` at `<ws>/model`:
+inference rejects an unsupported export version and compares the input grid
+coordinates with the stored training grid, so provenance records
+`training_grid_coordinates_checked = true` even without the original training
+files.
+
 ## Container
 
 The image uses Julia `1.12.6`; the repository `Manifest.toml` pins Julia
