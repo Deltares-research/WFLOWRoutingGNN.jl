@@ -1,14 +1,23 @@
+# Minimal scenario config for the workspace layout. Save it as
+# <ws>/scenarios/<name>.toml and run (one scenario per config):
+#   docker run --rm [--gpus all] -v "<ws>:/work" wflow-routing-gnn-infer:1.12.6 /work/scenarios/<name>.toml
+# Output goes to <ws>/output/<name>/. See docs/INFERENCE_SCENARIO.md.
+
 [inference]
-run_dir = "/models/trained-run"
-staticmaps = "/data/staticmaps.nc"
-forcing = "/data/forcing.nc"
-output_dir = "/output/scenario"
-start = "2025-01-15T00:00:00"
-end = "2025-01-31T00:00:00"
-device = "cpu"
+start = "2000-01-15T00:00:00"
+end = "2000-01-31T00:00:00"
+device = "cpu"                 # "gpu" requires --gpus all; no CPU fallback
 spinup_days = 14
-# Required only when the forcing NetCDF has no units attribute.
+# Required only when the forcing NetCDF variable has no units attribute.
 # forcing_units = "m^3 s^-1"
+# Optional overrides (defaults shown); relative paths resolve against the
+# workspace root and must stay inside it.
+# run_dir = "model"
+# staticmaps = "input/staticmaps.nc"
+# forcing = "input/forcing.nc"
+# output_dir = "output/<config file stem>"
+# overwrite = false            # true replaces an existing scenario_pred.nc/provenance.toml
+# verify_checksums = false     # true hashes model files, staticmaps and forcing against model/export.toml
 # schema = "v1"
 
 [scenario]

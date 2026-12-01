@@ -7,8 +7,89 @@ The run must contain artifacts written by this repository with the current
 `PREP_SCHEMA_VERSION`; keep the original `model/` and `prep/` directories
 together.
 
-Copy `experiments/inference_scenario.example.toml` and set `[inference]` and
-`[scenario]`. Paths are resolved relative to the config file. `run_dir` points
+## Workspace usage (primary)
+
+1. On the training machine, export the trained run (see *Exporting a trained
+   run* below): `julia --project=. scripts/export_inference_bundle.jl <run_dir> <ws>`.
+2. Copy the whole workspace `<ws>` to the target machine.
+3. Put one scenario config per run in `<ws>/scenarios/<name>.toml` and run
+
+```sh
+docker run --rm [--gpus all] -v "<ws>:/work" wflow-routing-gnn-infer:1.12.6 /work/scenarios/<name>.toml
+```
+
+Results go to `<ws>/output/<name>/` (`scenario_pred.nc`, `provenance.toml`).
+Workspace layout:
+
+```text
+<ws>/
+  model/                        exported trained run
+    prep/preprocessed.jld2
+    model/model.jld2
+    model/model_settings.toml
+    export.toml
+  input/
+    staticmaps.nc
+    forcing.nc
+  scenarios/<name>.toml
+  output/<name>/                created per run
+```
+
+A minimal scenario config (`experiments/inference_scenario.example.toml`):
+
+```toml
+[inference]
+start = "2000-01-15T00:00:00"
+end = "2000-01-31T00:00:00"
+device = "cpu"                  # or "gpu" (add --gpus all)
+spinup_days = 14
+# forcing_units = "m^3 s^-1"    # only if the forcing variable has no units attribute
+
+[scenario]
+lon_min = 14.0
+lon_max = 16.0
+lat_min = 45.0
+lat_max = 47.0
+manning_factor = 1.2
+application = "during_spinup"
+```
+
+**Path rule.** *Workspace mode* applies when the config file's parent directory
+is named `scenarios` (workspace root = its parent, `/work` in the container; the
+same works for local runs, e.g. `julia --project=. scripts/infer_scenario.jl
+<ws>\scenarios\<name>.toml`), or when `[inference] workspace = "<path>"` is set
+(relative to the config directory). Omitted paths default to `run_dir =
+<root>/model`, `staticmaps = <root>/input/staticmaps.nc`, `forcing =
+<root>/input/forcing.nc`, `output_dir = <root>/output/<config file stem>`.
+Explicit paths are allowed; relative ones resolve against the workspace root
+(not the config directory), and every resolved path (after resolving `..` and,
+for existing paths, symlinks) must lie inside the root. A missing default file
+or directory is reported together with the expected layout. *Legacy mode*
+(config not in `scenarios/`, no `workspace` key) is unchanged: `run_dir`,
+`staticmaps`, `forcing` and `output_dir` are required, relative paths resolve
+against the config file's directory, and there is no containment restriction.
+
+**One scenario per config.** Only one `[inference]` and one `[scenario]` table
+are accepted; unknown tables and unknown keys are rejected with the list of
+allowed keys.
+
+**Output safety.** If `output_dir` already holds `scenario_pred.nc` or
+`provenance.toml`, the run fails before loading the model or forcing unless
+`[inference] overwrite = true` (default `false`), which replaces both files.
+This applies in both modes.
+
+**Checksums.** Provenance records the mode, the workspace root, the full config
+contents and, when `run_dir` has `export.toml`, its `export_version`,
+`source_run_dir` and per exported file the recorded size/SHA-256, the file now
+used and whether its size matches. Large files are not hashed by default;
+`[inference] verify_checksums = true` hashes the model files, staticmaps and
+forcing (streamed; slow for a 12 GB forcing) and fails on any mismatch with
+`export.toml` — so it also fails for user-supplied forcing that differs from the
+exported one.
+
+## Config reference
+
+`run_dir` points
 to the trained run directory; `staticmaps` is the input Wflow grid and `forcing`
 is a CF-NetCDF containing the configured schema's `river_inwater` variable and
 a `time` coordinate. Ground-truth `river_q` and `river_h` are neither read nor
@@ -111,7 +192,8 @@ export refuses a non-empty `<ws>/model` or existing input files unless
 (`INFERENCE_EXPORT_VERSION`), `PREP_SCHEMA_VERSION`, package version and git
 commit (when available), source paths, UTC export time, every exported file
 (path relative to `<ws>`, size, SHA-256) and the training grid
-(`[training_grid]` lon/lat vectors and size). Point `run_dir` at `<ws>/model`:
+(`[training_grid]` lon/lat vectors and size). `run_dir` defaults to `<ws>/model`
+in workspace mode:
 inference rejects an unsupported export version and compares the input grid
 coordinates with the stored training grid, so provenance records
 `training_grid_coordinates_checked = true` even without the original training
@@ -129,20 +211,19 @@ The launcher is copied from `scripts/` during image build:
 
 ```sh
 docker build -t wflow-routing-gnn-infer:1.12.6 .
-docker run --rm \
-  -v "$PWD/inference.toml:/config/inference.toml:ro" \
-  -v "/path/to/trained-run:/models/trained-run:ro" \
-  -v "/path/to/input:/data:ro" \
-  -v "/path/to/output:/output" \
-  wflow-routing-gnn-infer:1.12.6 /config/inference.toml
+docker run --rm -v "/path/to/ws:/work" wflow-routing-gnn-infer:1.12.6 /work/scenarios/<name>.toml
 ```
 
-Only the config, trained artifact directory, input data, and writable output
-directory are launch-time mounts; no launcher/script mount is needed. The
-config paths inside the container must use the shown container-visible paths.
-On Windows PowerShell, use corresponding absolute Windows paths in Docker
-volume specifications, for example
-`-v "C:\data\input:/data:ro"`; ensure the drives are shared with Docker Desktop.
+Only the workspace is mounted (read-write; inference writes only to
+`output/`); no launcher/script mount is needed. On Windows PowerShell use the
+absolute Windows path, e.g. `-v "C:\Users\me\ws:/work"`; ensure the drive is
+shared with Docker Desktop.
+
+*Advanced (legacy multi-mount).* A config outside a `scenarios/` directory with
+explicit container paths still works, e.g. `-v "$PWD/inference.toml:/config/inference.toml:ro"
+-v "/path/to/trained-run:/models/trained-run:ro" -v "/path/to/input:/data:ro"
+-v "/path/to/output:/output" ... /config/inference.toml`, with all four paths set
+in the config (see `experiments/sava_v081_inference_check/inference.toml`).
 
 The locked CUDA.jl 5.11.1 runtime JLL provides a 12.4 artifact for Linux
 x86_64 and aarch64; its compiler and cuDNN JLLs also provide CUDA 12

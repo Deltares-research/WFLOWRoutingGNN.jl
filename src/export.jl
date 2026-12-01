@@ -58,6 +58,32 @@ function _copy_with_sha256(src::AbstractString, dst::AbstractString;
     return done, bytes2hex(SHA.digest!(ctx))
 end
 
+"""
+    _sha256_file(path; chunk = 1 << 26, log_every = 1 << 30) -> (size, sha256)
+
+Streamed SHA-256 of `path` (same chunking/progress logging as
+[`_copy_with_sha256`](@ref), without writing a copy).
+"""
+function _sha256_file(path::AbstractString; chunk::Int = 1 << 26, log_every::Int = 1 << 30)
+    total = filesize(path)
+    ctx = SHA.SHA2_256_CTX()
+    buf = Vector{UInt8}(undef, chunk)
+    done, next_log = 0, log_every
+    open(path, "r") do io
+        while !eof(io)
+            n = readbytes!(io, buf, chunk)
+            n == 0 && break
+            SHA.update!(ctx, buf, n)
+            done += n
+            if done >= next_log
+                @info "Hashing" path progress = "$(round(100 * done / total; digits = 1))%"
+                next_log += log_every
+            end
+        end
+    end
+    return done, bytes2hex(SHA.digest!(ctx))
+end
+
 function _git_commit(dir::AbstractString)
     git = Sys.which("git")
     isnothing(git) && return nothing
@@ -205,5 +231,8 @@ function _load_export_metadata(run_dir::AbstractString)
         throw(ArgumentError("$file training_grid lon/lat lengths do not match nrows/ncols"))
     schema_file = get(meta, "schema_file", nothing)
     return (; file, training_grid = (; lon, lat),
-            schema_file = isnothing(schema_file) ? nothing : joinpath(run_dir, schema_file))
+            schema_file = isnothing(schema_file) ? nothing : joinpath(run_dir, schema_file),
+            export_version = version,
+            source_run_dir = String(get(meta, "source_run_dir", "")),
+            files = [Dict{String,Any}(f) for f in get(meta, "files", Any[])])
 end

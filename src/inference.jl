@@ -21,30 +21,172 @@ function _scenario_datetime(value, field::AbstractString)
     end
 end
 
+const _SCENARIO_INFERENCE_KEYS = ("run_dir", "staticmaps", "forcing", "output_dir",
+                                  "start", "end", "device", "spinup_days",
+                                  "forcing_units", "schema", "workspace",
+                                  "overwrite", "verify_checksums")
+const _SCENARIO_SCENARIO_KEYS = ("lon_min", "lon_max", "lat_min", "lat_max",
+                                 "manning_factor", "application")
+const _SCENARIO_OUTPUT_FILES = ("scenario_pred.nc", "provenance.toml")
+
+const _WORKSPACE_LAYOUT = """
+<workspace>/
+  model/                    exported trained run (export_inference_bundle)
+    prep/preprocessed.jld2
+    model/model.jld2
+    model/model_settings.toml
+    export.toml
+  input/
+    staticmaps.nc
+    forcing.nc
+  scenarios/<name>.toml     this config
+  output/<name>/            created per run"""
+
+function _strip_sep(p::AbstractString)
+    s = rstrip(p, ['/', '\\'])
+    return isempty(s) || endswith(s, ':') ? String(p) : String(s)
+end
+
+# Canonical form for containment checks: lexical normalization, then realpath of
+# the longest existing prefix (resolves symlinks/junctions and short names).
+function _canonical_path(path::AbstractString)
+    p = _strip_sep(normpath(abspath(path)))
+    rest = String[]
+    while !ispath(p)
+        parent = _strip_sep(dirname(p))
+        parent == p && break
+        pushfirst!(rest, basename(p))
+        p = parent
+    end
+    base = p
+    if ispath(p)
+        base = try
+            realpath(p)
+        catch
+            p
+        end
+    end
+    return _strip_sep(normpath(joinpath(base, rest...)))
+end
+
+function _path_inside(path::AbstractString, root::AbstractString)
+    a, r = _canonical_path(path), _canonical_path(root)
+    if Sys.iswindows()
+        a, r = lowercase(a), lowercase(r)
+    end
+    return a == r || startswith(a, joinpath(r, ""))
+end
+
+_scenario_bool(inf, key) = begin
+    value = get(inf, key, false)
+    value isa Bool || throw(ArgumentError("inference.$key must be true or false"))
+    value
+end
+
+function _check_scenario_keys(parsed::AbstractDict)
+    unknown = sort([k for k in keys(parsed) if !(k in ("inference", "scenario"))])
+    isempty(unknown) ||
+        throw(ArgumentError("config has unknown top-level entries $(join(repr.(unknown), ", ")); " *
+                            "one scenario per config: only [inference] and [scenario] are allowed"))
+    for (table, allowed) in (("inference", _SCENARIO_INFERENCE_KEYS),
+                             ("scenario", _SCENARIO_SCENARIO_KEYS))
+        haskey(parsed, table) || throw(ArgumentError("config is missing [$table]"))
+        parsed[table] isa AbstractDict ||
+            throw(ArgumentError("config must contain exactly one [$table] table " *
+                                "(arrays of tables such as [[$table]] are not supported; one scenario per config)"))
+        bad = sort([k for k in keys(parsed[table]) if !(k in allowed)])
+        isempty(bad) ||
+            throw(ArgumentError("[$table] has unknown keys $(join(repr.(bad), ", ")); " *
+                                "allowed keys: $(join(allowed, ", "))"))
+    end
+end
+
+# Workspace root: explicit `inference.workspace` (relative to the config dir), else
+# the parent of a `scenarios/` directory holding the config; `nothing` = legacy mode.
+function _scenario_workspace_root(inf, config_dir::AbstractString)
+    if haskey(inf, "workspace")
+        ws = inf["workspace"]
+        ws isa AbstractString && !isempty(ws) ||
+            throw(ArgumentError("inference.workspace must be a non-empty path string"))
+        root = normpath(isabspath(ws) ? String(ws) : joinpath(config_dir, ws))
+        isdir(root) ||
+            throw(ArgumentError("inference.workspace is not a directory: $root"))
+        return _strip_sep(root)
+    end
+    basename(_strip_sep(config_dir)) == "scenarios" || return nothing
+    return _strip_sep(dirname(_strip_sep(config_dir)))
+end
+
+function _workspace_path(inf, key::AbstractString, default::AbstractString,
+                         root::AbstractString)
+    value = get(inf, key, nothing)
+    if isnothing(value)
+        return normpath(joinpath(root, default)), true
+    end
+    value isa AbstractString && !isempty(value) ||
+        throw(ArgumentError("inference.$key must be a non-empty path string"))
+    resolved = _strip_sep(normpath(isabspath(value) ? String(value) : joinpath(root, value)))
+    _path_inside(resolved, root) ||
+        throw(ArgumentError("inference.$key = $(repr(value)) resolves to $resolved, which is outside " *
+                            "the workspace root $root; workspace paths must stay inside the root " *
+                            "(relative paths resolve against the root)"))
+    return resolved, false
+end
+
+function _workspace_missing(key, path, is_default, kind, root)
+    what = is_default ? "default $key" : "inference.$key"
+    return ArgumentError("workspace $root: $what is not a $kind: $path\n" *
+                         "Expected workspace layout:\n$_WORKSPACE_LAYOUT")
+end
+
 """
     parse_scenario_config(path) -> NamedTuple
 
 Parse and validate the TOML configuration for a cold-start inference scenario.
-Relative file paths are resolved relative to the config file.
+
+Workspace mode (config inside a `scenarios/` directory, or `inference.workspace`
+set): omitted paths default to the workspace layout, relative paths resolve
+against the workspace root and every path must stay inside it. Legacy mode
+(otherwise): `run_dir`, `staticmaps`, `forcing` and `output_dir` are required and
+relative paths resolve against the config file's directory. See
+`docs/INFERENCE_SCENARIO.md`.
 """
 function parse_scenario_config(path::AbstractString)
     isfile(path) || throw(ArgumentError("inference config not found: $path"))
     config_dir = dirname(abspath(path))
     parsed = TOML.parsefile(path)
-    haskey(parsed, "inference") || throw(ArgumentError("config is missing [inference]"))
-    haskey(parsed, "scenario") || throw(ArgumentError("config is missing [scenario]"))
+    _check_scenario_keys(parsed)
     inf, sc = parsed["inference"], parsed["scenario"]
-    run_dir = _scenario_path(String(get(inf, "run_dir", "")), config_dir)
-    staticmaps = _scenario_path(String(get(inf, "staticmaps", "")), config_dir)
-    forcing = _scenario_path(String(get(inf, "forcing", "")), config_dir)
-    output_dir = _scenario_path(String(get(inf, "output_dir", "")), config_dir)
-    isdir(run_dir) || throw(ArgumentError("inference.run_dir is not a directory: $run_dir"))
-    isfile(staticmaps) ||
-        throw(ArgumentError("inference.staticmaps is not a file: $staticmaps"))
-    isfile(forcing) ||
-        throw(ArgumentError("inference.forcing is not a file: $forcing"))
+    root = _scenario_workspace_root(inf, config_dir)
+    if isnothing(root)
+        mode = :legacy
+        run_dir = _scenario_path(String(get(inf, "run_dir", "")), config_dir)
+        staticmaps = _scenario_path(String(get(inf, "staticmaps", "")), config_dir)
+        forcing = _scenario_path(String(get(inf, "forcing", "")), config_dir)
+        output_dir = _scenario_path(String(get(inf, "output_dir", "")), config_dir)
+        isdir(run_dir) || throw(ArgumentError("inference.run_dir is not a directory: $run_dir"))
+        isfile(staticmaps) ||
+            throw(ArgumentError("inference.staticmaps is not a file: $staticmaps"))
+        isfile(forcing) ||
+            throw(ArgumentError("inference.forcing is not a file: $forcing"))
+    else
+        mode = :workspace
+        isdir(root) || throw(ArgumentError("workspace root is not a directory: $root"))
+        stem = splitext(basename(path))[1]
+        run_dir, d_run = _workspace_path(inf, "run_dir", "model", root)
+        staticmaps, d_static = _workspace_path(inf, "staticmaps",
+                                               joinpath("input", "staticmaps.nc"), root)
+        forcing, d_forcing = _workspace_path(inf, "forcing", joinpath("input", "forcing.nc"), root)
+        output_dir, _ = _workspace_path(inf, "output_dir", joinpath("output", stem), root)
+        isdir(run_dir) || throw(_workspace_missing("run_dir", run_dir, d_run, "directory", root))
+        isfile(staticmaps) ||
+            throw(_workspace_missing("staticmaps", staticmaps, d_static, "file", root))
+        isfile(forcing) || throw(_workspace_missing("forcing", forcing, d_forcing, "file", root))
+    end
     (ispath(output_dir) && !isdir(output_dir)) &&
         throw(ArgumentError("inference.output_dir exists but is not a directory: $output_dir"))
+    overwrite = _scenario_bool(inf, "overwrite")
+    verify_checksums = _scenario_bool(inf, "verify_checksums")
 
     start = _scenario_datetime(get(inf, "start", nothing), "start")
     stop = _scenario_datetime(get(inf, "end", nothing), "end")
@@ -76,17 +218,23 @@ function parse_scenario_config(path::AbstractString)
         throw(ArgumentError("scenario.application must be \"during_spinup\" or \"output_window\""))
 
     schema = get(inf, "schema", nothing)
+    base_dir = mode == :workspace ? root : config_dir
     schema = isnothing(schema) ? nothing :
              (isabspath(String(schema)) ? String(schema) :
-              (isfile(joinpath(config_dir, String(schema))) ?
-               joinpath(config_dir, String(schema)) : String(schema)))
+              (isfile(joinpath(base_dir, String(schema))) ?
+               joinpath(base_dir, String(schema)) : String(schema)))
+    if mode == :workspace && !isnothing(schema) && isfile(schema) &&
+       !_path_inside(schema, root)
+        throw(ArgumentError("inference.schema resolves to $schema, which is outside the workspace root $root"))
+    end
     declared_units = get(inf, "forcing_units", nothing)
     !isnothing(declared_units) && !(declared_units isa AbstractString) &&
         throw(ArgumentError("inference.forcing_units must be a string when provided"))
     return (; run_dir, staticmaps, forcing, output_dir, start, stop, device,
             spinup_days, schema, declared_units,
             lon_min, lon_max, lat_min, lat_max, factor, application,
-            config_file = abspath(path))
+            config_file = abspath(path), mode, workspace_root = root,
+            overwrite, verify_checksums, config_contents = parsed)
 end
 
 function _load_scenario_prep(run_dir::AbstractString)
@@ -478,15 +626,71 @@ function _scenario_physical_states(states, prep::PrepBundle)
     return out
 end
 
+function _check_scenario_output(config)
+    existing = [f for f in _SCENARIO_OUTPUT_FILES if ispath(joinpath(config.output_dir, f))]
+    isempty(existing) || get(config, :overwrite, false) ||
+        throw(ArgumentError("output directory $(config.output_dir) already contains " *
+                            "$(join(existing, " and ")); set `overwrite = true` in [inference] " *
+                            "to replace them, or choose another output_dir / config name"))
+    return nothing
+end
+
+# Map files recorded in export.toml (paths relative to the export workspace) to the
+# files this run uses, compare sizes and optionally SHA-256 (streamed).
+function _scenario_export_inputs(config, export_meta)
+    isnothing(export_meta) && return nothing
+    verify = get(config, :verify_checksums, false)
+    entries = Dict{String,Any}()
+    mismatches = String[]
+    for f in export_meta.files
+        rel = String(f["path"])
+        current = rel == "input/staticmaps.nc" ? config.staticmaps :
+                  rel == "input/forcing.nc" ? config.forcing :
+                  startswith(rel, "model/") ?
+                  joinpath(config.run_dir, split(rel[length("model/")+1:end], '/')...) :
+                  nothing
+        isnothing(current) && continue
+        exists = isfile(current)
+        size_now = exists ? filesize(current) : -1
+        entry = Dict{String,Any}("current_path" => current,
+                                 "recorded_size" => f["size"],
+                                 "recorded_sha256" => f["sha256"],
+                                 "current_size" => size_now,
+                                 "size_matches" => size_now == f["size"])
+        if verify
+            if exists
+                @info "Verifying checksum against export.toml" file = current size_bytes = size_now
+                _, sha = _sha256_file(current)
+                entry["current_sha256"] = sha
+                entry["sha256_matches"] = sha == f["sha256"]
+                sha == f["sha256"] || push!(mismatches, "$rel ($current): sha256 $sha != recorded $(f["sha256"])")
+            else
+                entry["sha256_matches"] = false
+                push!(mismatches, "$rel: file not found at $current")
+            end
+        end
+        entries[rel] = entry
+    end
+    isempty(mismatches) ||
+        throw(ArgumentError("verify_checksums: files differ from $(export_meta.file):\n  " *
+                            join(mismatches, "\n  ")))
+    return entries
+end
+
 """
     inference_scenario(config) -> NamedTuple
 
 Run one cold-start, forcing-only Manning scenario from a saved training run.
 This operation loads no training/validation split data and never starts a
-baseline run.
+baseline run. Refuses to replace existing outputs unless `config.overwrite`.
 """
 function inference_scenario(config::NamedTuple)
+    _check_scenario_output(config)
     export_meta = _load_export_metadata(config.run_dir)
+    get(config, :verify_checksums, false) && isnothing(export_meta) &&
+        throw(ArgumentError("verify_checksums = true requires $(joinpath(config.run_dir, "export.toml")) " *
+                            "(written by export_inference_bundle)"))
+    export_inputs = _scenario_export_inputs(config, export_meta)
     @info "Loading saved scenario preprocessing artifacts" run_dir=config.run_dir
     prep = _load_scenario_prep(config.run_dir)
     prep.domain == "river" ||
@@ -564,6 +768,11 @@ function inference_scenario(config::NamedTuple)
     timestamps = forcing.times[time_axis.start_i:time_axis.end_i]
     mkpath(config.output_dir)
     output_file = joinpath(config.output_dir, "scenario_pred.nc")
+    provenance_file = joinpath(config.output_dir, "provenance.toml")
+    # Re-check: another run may have written here meanwhile; overwrite replaces.
+    _check_scenario_output(config)
+    rm(output_file; force = true)
+    rm(provenance_file; force = true)
     @info "Writing scenario predictions" output_file frames=n_outputs
     write_regrid_to_netcdf(grids, config.staticmaps, timestamps, output_file; schema)
 
@@ -571,6 +780,9 @@ function inference_scenario(config::NamedTuple)
         "config_version" => SCENARIO_CONFIG_VERSION,
         "prep_schema_version" => prep.prep_schema,
         "config_file" => config.config_file,
+        "mode" => String(get(config, :mode, :legacy)),
+        "overwrite" => get(config, :overwrite, false),
+        "verify_checksums" => get(config, :verify_checksums, false),
         "run_dir" => config.run_dir,
         "model_weights" => joinpath(model_dir, "model.jld2"),
         "model_settings" => settings_file,
@@ -596,10 +808,21 @@ function inference_scenario(config::NamedTuple)
         "timestep_seconds" => Float64(prep.dt),
         "output_frames" => n_outputs,
     )
-    open(joinpath(config.output_dir, "provenance.toml"), "w") do io
+    root = get(config, :workspace_root, nothing)
+    isnothing(root) || (provenance["workspace_root"] = root)
+    contents = get(config, :config_contents, nothing)
+    isnothing(contents) || (provenance["scenario_config"] = contents)
+    if !isnothing(export_meta)
+        provenance["export"] = Dict{String,Any}(
+            "export_file" => export_meta.file,
+            "export_version" => export_meta.export_version,
+            "source_run_dir" => export_meta.source_run_dir,
+            "files" => export_inputs)
+    end
+    open(provenance_file, "w") do io
         TOML.print(io, provenance)
     end
-    return (; output_file, provenance_file = joinpath(config.output_dir, "provenance.toml"),
+    return (; output_file, provenance_file,
             n_affected, n_timesteps = n_outputs, device = config.device)
 end
 

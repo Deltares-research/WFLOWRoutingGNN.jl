@@ -93,7 +93,7 @@ the first model call; the sysimage changes are reverted. Nothing to pick up.
 
 ---
 
-# Inference container — config-only launch from a workspace layout (PROPOSED 30-11-2026)
+# Inference container — config-only launch from a workspace layout (IMPLEMENTED 01-12-2026)
 
 See DECISIONS.md, 30-11-2026. Goal: on a machine without the repo or training,
 run `docker run --rm [--gpus all] -v "<ws>:/work" wflow-routing-gnn-infer:1.12.6
@@ -159,7 +159,7 @@ run `docker run --rm [--gpus all] -v "<ws>:/work" wflow-routing-gnn-infer:1.12.6
       *Implemented 30-11-2026 (`INFERENCE_EXPORT_VERSION = 1`; `SHA` stdlib added
       to Project.toml, Manifest resolved). Tests pass. Note: `git_commit` records
       HEAD only, not uncommitted changes.*
-- [ ] **Layout defaults in the scenario config.** When omitted: `run_dir =
+- [x] **Layout defaults in the scenario config.** When omitted: `run_dir =
       "/work/model"`, `staticmaps = "/work/input/staticmaps.nc"`, `forcing =
       "/work/input/forcing.nc"`, `output_dir = "/work/output/<config file stem>"`.
       Explicit paths stay allowed; relative paths resolve against the workspace
@@ -168,20 +168,36 @@ run `docker run --rm [--gpus all] -v "<ws>:/work" wflow-routing-gnn-infer:1.12.6
       test it. Reject resolved paths outside the workspace root with a clear
       error. The workspace root defaults to `/work`, overridable for local
       (non-container) runs via an env var or config key.
-- [ ] **One scenario per config.** Keep single `[scenario]`; reject unknown keys
+      *Implemented 01-12-2026 (`parse_scenario_config`): workspace mode when the
+      config's parent dir is `scenarios/` (root = its parent) or `[inference]
+      workspace` is set; relative paths → root, containment checked after
+      normpath/realpath. Legacy mode (otherwise) unchanged. Documented in
+      INFERENCE_SCENARIO.md. Tests pass (user-run 01-12-2026).*
+- [x] **One scenario per config.** Keep single `[scenario]`; reject unknown keys
       / extra scenario tables with a clear error.
-- [ ] **Output safety.** Fail if `output/<name>/` already contains
+      *Implemented 01-12-2026: unknown top-level tables, `[[...]]` arrays and
+      unknown keys rejected (error lists allowed keys). Tests pass.*
+- [x] **Output safety.** Fail if `output/<name>/` already contains
       `scenario_pred.nc` unless `overwrite = true` in the config.
-- [ ] **Errors and provenance.** Missing layout entries produce an error that
+      *Implemented 01-12-2026: also `provenance.toml`; checked first in
+      `inference_scenario` (before export/model/forcing loading), both modes.
+      Tests pass.*
+- [x] **Errors and provenance.** Missing layout entries produce an error that
       prints the expected layout. Provenance additionally records workspace root,
       the scenario config contents/path, SHA-256 of model files (from
       `export.toml`), staticmaps and forcing (hashing the large forcing may be slow —
       log progress or allow `hash_forcing = false`).
-- [ ] **Docs & example.** Update `docs/INFERENCE_SCENARIO.md` and
+      *Implemented 01-12-2026: provenance `mode`, `workspace_root`,
+      `[scenario_config]` (parsed config), `[export]` (version, source run dir,
+      recorded size/SHA-256 per file, current size + `size_matches`). Hashing is
+      opt-in: `verify_checksums = true` streams SHA-256 of model files, staticmaps
+      and forcing (`_sha256_file`) and fails on mismatch. Tests pass.*
+- [x] **Docs & example.** Update `docs/INFERENCE_SCENARIO.md` and
       `experiments/inference_scenario.example.toml` to the workspace layout as
       the primary usage (export → copy workspace → `docker run`), keep the
       multi-mount form only as an advanced note. Show the minimal scenario TOML.
-- [ ] **Tests.** (1) Export the test-fixture trained run to a temp workspace and
+      *Done 01-12-2026.*
+- [x] **Tests.** (1) Export the test-fixture trained run to a temp workspace and
       assert the exact file list (nothing extra, nothing missing). (2) Run
       `inference_scenario` from the exported workspace with workspace root set to
       the temp dir and compare outputs with a run from the original run directory
@@ -190,12 +206,24 @@ run `docker run --rm [--gpus all] -v "<ws>:/work" wflow-routing-gnn-infer:1.12.6
       workspace, export-version mismatch, existing output without overwrite.
       (5) Training-grid coordinate check runs (provenance flag true) from an
       exported bundle without the original staticmaps path.
-- [ ] **Container smoke test (user-run).** Export the Sava run
+      *(3), (4) added 01-12-2026 in `test/test_pipeline.jl` (plus overwrite=true,
+      unknown key/table, legacy relative paths, verify_checksums pass/fail);
+      all pass (user-run 01-12-2026, after fixing a test-only closure that
+      rebound the outer `inf`).*
+- [x] **Container smoke test (user-run).** Export the Sava run
       (`experiments/sava_v081_e25_fulldomain_kmin002/..._hps01_s01`), including
       the full forcing file, to a fresh workspace outside the repo and run CPU
       and GPU with only the workspace mount, for at least two scenario configs
       with different windows against the same export. Report exported size and
       file list.
+      *Done 01-12-2026 (user-run): Sava export to `C:\Users\tromp_wm\wflow_ws_sava`
+      (6 files, ~12.5 GB, forcing 12 435 203 330 B); rebuilt image run with only
+      `-v <ws>:/work` for `manning_x1.2` (GPU, 2000-01-15..31, 14 d spin-up) and
+      `manning_x0.8` (CPU, 2000-01-22..31, 14 d spin-up). Both provenance files show
+      `mode = "workspace"`, `workspace_root = "/work"`, `export_version = 1`,
+      `training_grid_coordinates_checked = true`, `size_matches = true` for all
+      exported files. Numerical CPU/GPU agreement and scenario accuracy vs Wflow
+      are not covered by this smoke test.*
 - Touch: `src/inference.jl`, `src/pipeline.jl` (export/load helpers),
   `scripts/export_inference_bundle.jl` (new), `docs/INFERENCE_SCENARIO.md`,
   `experiments/inference_scenario.example.toml`, `test/test_pipeline.jl`.

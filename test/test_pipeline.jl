@@ -540,7 +540,7 @@ end
 
         # --- Export of the trained run to a self-contained inference workspace ---
         function write_config(name, cfg)
-            path = joinpath(tmp, name)
+            local path = joinpath(tmp, name)
             open(io -> TOML.print(io, cfg), path, "w")
             return path
         end
@@ -668,6 +668,103 @@ end
         @test TOML.parsefile(plain_result.provenance_file)["training_grid_coordinates_checked"] == false
         @test isequal(load_regrid_nc(moved_result.output_file, vars),
                       load_regrid_nc(plain_result.output_file, vars))
+
+        # --- Config-only launch from the workspace layout ---
+        errmsg(f) = try
+            f(); ""
+        catch e
+            e isa ArgumentError ? sprint(showerror, e) : rethrow()
+        end
+        function write_ws_config(dir, name, inf_extra = Dict{String,Any}();
+                                 extra_tables = Dict{String,Any}())
+            inf_cfg = Dict{String,Any}(k => orig_config["inference"][k]
+                                       for k in ("start", "end", "device", "spinup_days"))
+            inwater_has_units || (inf_cfg["forcing_units"] = "m^3 s^-1")
+            merge!(inf_cfg, inf_extra)
+            local cfg = merge(Dict{String,Any}("inference" => inf_cfg,
+                                               "scenario" => deepcopy(orig_config["scenario"])),
+                              extra_tables)
+            mkpath(dir)
+            local path = joinpath(dir, name)
+            open(io -> TOML.print(io, cfg), path, "w")
+            return path
+        end
+        s1 = write_ws_config(joinpath(ws, "scenarios"), "s1.toml")
+        s1_cfg = parse_scenario_config(s1)
+        @test s1_cfg.mode == :workspace
+        @test s1_cfg.run_dir == normpath(joinpath(ws, "model"))
+        @test s1_cfg.output_dir == normpath(joinpath(ws, "output", "s1"))
+        s1_result = inference_scenario(s1)
+        @test normpath(s1_result.output_file) == normpath(joinpath(ws, "output", "s1", "scenario_pred.nc"))
+        s1_out = load_regrid_nc(s1_result.output_file, vars)
+        for var in vars
+            @test isequal(s1_out[var], ws_out[var])
+        end
+        s1_prov = TOML.parsefile(s1_result.provenance_file)
+        @test s1_prov["mode"] == "workspace"
+        @test normpath(s1_prov["workspace_root"]) == normpath(ws)
+        @test s1_prov["scenario_config"]["scenario"]["manning_factor"] == 1.0
+        @test s1_prov["export"]["export_version"] == INFERENCE_EXPORT_VERSION
+        @test s1_prov["export"]["source_run_dir"] == normpath(abspath(run_dir))
+        @test all(f -> f["size_matches"], values(s1_prov["export"]["files"]))
+        @test haskey(s1_prov["export"]["files"], "input/forcing.nc")
+
+        # Existing outputs: refused before any work unless overwrite = true.
+        s1_mtime = mtime(s1_result.output_file)
+        @test occursin("overwrite", errmsg(() -> inference_scenario(s1)))
+        @test mtime(s1_result.output_file) == s1_mtime
+        s1_over = write_ws_config(joinpath(ws, "scenarios"), "s1.toml",
+                                  Dict{String,Any}("overwrite" => true))
+        @test isfile(inference_scenario(s1_over).output_file)
+
+        # Layout and config errors.
+        ws_err = joinpath(tmp, "ws_err")
+        e1 = write_ws_config(joinpath(ws_err, "scenarios"), "e.toml")
+        @test occursin("model", errmsg(() -> parse_scenario_config(e1)))
+        @test occursin("Expected workspace layout", errmsg(() -> parse_scenario_config(e1)))
+        mkpath(joinpath(ws_err, "model"))
+        mkpath(joinpath(ws_err, "input"))
+        touch(joinpath(ws_err, "input", "staticmaps.nc"))
+        msg = errmsg(() -> parse_scenario_config(e1))
+        @test occursin("forcing.nc", msg) && occursin("Expected workspace layout", msg)
+        esc = write_ws_config(joinpath(ws, "scenarios"), "esc.toml",
+                              Dict{String,Any}("forcing" => "../x.nc"))
+        @test occursin("outside the workspace root", errmsg(() -> parse_scenario_config(esc)))
+        unk = write_ws_config(joinpath(ws, "scenarios"), "unk.toml",
+                              Dict{String,Any}("foo" => 1))
+        @test occursin("allowed keys", errmsg(() -> parse_scenario_config(unk)))
+        unt = write_ws_config(joinpath(ws, "scenarios"), "unt.toml";
+                              extra_tables = Dict{String,Any}("scenario2" => Dict("x" => 1)))
+        @test occursin("scenario2", errmsg(() -> parse_scenario_config(unt)))
+
+        # Legacy mode: explicit config-relative paths keep working.
+        legacy_cfg = deepcopy(ws_config)
+        legacy_cfg["inference"]["run_dir"] = "../ws/model"
+        legacy_cfg["inference"]["staticmaps"] = "../ws/input/staticmaps.nc"
+        legacy_cfg["inference"]["forcing"] = "../ws/input/forcing.nc"
+        legacy_cfg["inference"]["output_dir"] = "out"
+        mkpath(joinpath(tmp, "legacy"))
+        legacy_file = joinpath(tmp, "legacy", "l.toml")
+        open(io -> TOML.print(io, legacy_cfg), legacy_file, "w")
+        legacy_result = inference_scenario(legacy_file)
+        @test normpath(legacy_result.output_file) ==
+              normpath(joinpath(tmp, "legacy", "out", "scenario_pred.nc"))
+        @test TOML.parsefile(legacy_result.provenance_file)["mode"] == "legacy"
+
+        # verify_checksums: passes on a clean export, fails on a corrupted copy.
+        ver = write_ws_config(joinpath(ws, "scenarios"), "ver.toml",
+                              Dict{String,Any}("verify_checksums" => true))
+        ver_prov = TOML.parsefile(inference_scenario(ver).provenance_file)
+        @test all(f -> f["sha256_matches"], values(ver_prov["export"]["files"]))
+        ws_v = joinpath(tmp, "ws_v")
+        cp(ws, ws_v)
+        settings_copy = joinpath(ws_v, "model", "model", "model_settings.toml")
+        bytes = read(settings_copy)
+        bytes[end] = bytes[end] == UInt8(' ') ? UInt8('\n') : UInt8(' ')
+        write(settings_copy, bytes)
+        ver_bad = write_ws_config(joinpath(ws_v, "scenarios"), "ver_bad.toml",
+                                  Dict{String,Any}("verify_checksums" => true))
+        @test occursin("model_settings.toml", errmsg(() -> inference_scenario(ver_bad)))
 
         # --- Stage 4: analyze (from the NetCDFs; no model needed) ---
         dirs = (; output = out, plots = joinpath(run_dir, "plots"),

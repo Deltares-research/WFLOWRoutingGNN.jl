@@ -6,7 +6,7 @@ note that holds the full reasoning. Newest at the top.
 ---
 
 
-# PROPOSED 30-11-2026
+# IMPLEMENTED 30-11-2026 (shipped 2026-12-01)
 
 ## Inference container: config-only launch from a fixed workspace layout
 
