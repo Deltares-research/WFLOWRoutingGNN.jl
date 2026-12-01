@@ -41,3 +41,8 @@ slurm_logs/*
 scripts/test_gpu.jl
 test_gpu.sh
 !experiments/template_hparsearch.toml
+
+# Ignore some log files
+*.txt
+*.out
+*.log

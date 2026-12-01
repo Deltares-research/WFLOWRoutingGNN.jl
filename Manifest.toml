@@ -2,7 +2,7 @@
 
 julia_version = "1.12.6"
 manifest_format = "2.0"
-project_hash = "933d17c14dd61a8fcb83f290e0c93c6dcf74b7f7"
+project_hash = "5cff6837039fd4e6596b9530368c38dddf1565cd"
 
 [[deps.ADTypes]]
 git-tree-sha1 = "bbc22a9a08a0ef6460041086d8a7b27940ed4ffd"
@@ -2495,7 +2495,7 @@ uuid = "d48b7d99-76e7-47ae-b1d5-ff0c1cf9a818"
 version = "1.0.2"
 
 [[deps.WflowRoutingGNN]]
-deps = ["BenchmarkTools", "CUDA", "CairoMakie", "ChainRulesCore", "Dates", "Flux", "Functors", "GraphNeuralNetworks", "JLD2", "MLUtils", "NCDatasets", "ParameterSchedulers", "Printf", "ProgressMeter", "Random", "SparseArrays", "Statistics", "TOML", "Test", "Wflow", "cuDNN"]
+deps = ["BenchmarkTools", "CUDA", "CairoMakie", "ChainRulesCore", "Dates", "Flux", "Functors", "GraphNeuralNetworks", "JLD2", "MLUtils", "NCDatasets", "ParameterSchedulers", "Printf", "ProgressMeter", "Random", "SHA", "SparseArrays", "Statistics", "TOML", "Test", "Wflow", "cuDNN"]
 path = "."
 uuid = "9825b581-251b-4c53-97e4-525ecf461aea"
 version = "0.1.0"

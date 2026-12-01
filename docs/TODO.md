@@ -67,6 +67,27 @@ requiring ground-truth q/h throughout the window.
       scenario successfully on CPU and on GPU (`--gpus all`) with only the
       documented mounts. CPU/GPU numerical agreement of those outputs has not
       yet been compared.
+      **Planned 01-12-2026 (CPU/GPU agreement on Sava):** in the exported
+      workspace run three configs over 2000-01-15..2000-06-30 with 14 d spin-up:
+      factor 1.2 on CPU, factor 1.2 on GPU, factor 1.0 on CPU. Compare with
+      `scripts/compare_scenario_outputs.jl` (river_q/river_h): identical missing
+      mask; relative diff above a flow/depth floor (q ≥ 1 m³/s, h ≥ 0.05 m) with
+      median ≤ 1e-5 and 99.9th pct ≤ 1e-3; no sustained growth of the per-step
+      max relative diff; CPU–GPU noise < 1 % of the scenario signal
+      (factor 1.2 − 1.0) inside the bbox where the signal is non-negligible.
+      Thresholds are provisional; sustained growth would indicate rollout error
+      amplification (a model-stability finding), not just a device issue.
+      **Result 01-12-2026 (user-run, PASS):** Sava exported workspace,
+      2000-01-15..2000-06-30 (168 output steps, 14 d spin-up), factor 1.2 CPU vs
+      GPU, base factor 1.0 CPU. Masks identical. river_q: rel diff median 1.1e-7,
+      p99.9 1.3e-5, max 4.5e-5 (at the Sava outlet, ~351 m³/s); per-step max rel
+      decreases 4.5e-5 → ~6e-6. river_h: rel median 2.3e-7, p99.9 6.7e-5, max
+      1.1e-4; max |Δh| 0.23 mm → ~0.65 mm (early April) → 0.25 mm, tracking the flow
+      regime with flat relative error (~6–7e-5), i.e. bounded, no accumulation.
+      Noise/scenario-signal inside the bbox: q median 9.6e-6, p99.9 8.7e-4, max
+      2.6e-3; h median 4.2e-6, p99.9 6.4e-4, max 3.2e-3; none > 1 %. CPU and GPU
+      are interchangeable for these scenarios. Not covered: spin-up frames,
+      multi-year runs, other models/extremes; accuracy vs Wflow remains open.
 - [ ] Validate the provisional 14-day spin-up across additional dates, flow
       regimes and locations by comparing cold-start and Wflow-initialized
       rollouts. The initial local check covered three small-Sava validation
